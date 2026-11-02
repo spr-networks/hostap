@@ -1565,8 +1565,13 @@ skip_counting:
 		       "'%s'", iface);
 
 	if (wpa_auth_sta_set_vlan(sta->wpa_sm, hapd->wpa_auth,
-				  sta->vlan_id) < 0)
+				  sta->vlan_id) < 0) {
 		wpa_printf(MSG_INFO, "Failed to update VLAN-ID for WPA");
+		if (sta->vlan_id > 0 && !old_vlanid) {
+			ret = -1;
+			goto done;
+		}
+	}
 
 	ret = hostapd_drv_set_sta_vlan(iface, hapd, sta->addr, sta->vlan_id,
 				       mld_link_id);

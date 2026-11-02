@@ -189,6 +189,7 @@ struct wpa_state_machine {
 		u8 peer_addr[ETH_ALEN];
 
 		struct wpa_authenticator *wpa_auth;
+		struct wpa_group *group;
 	} mld_links[MAX_NUM_MLD_LINKS];
 #endif /* CONFIG_IEEE80211BE */
 
@@ -204,6 +205,7 @@ struct wpa_state_machine {
 /* per group key state machine data */
 struct wpa_group {
 	struct wpa_group *next;
+	struct wpa_authenticator *wpa_auth;
 	int vlan_id;
 
 	bool GInit;

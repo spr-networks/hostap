@@ -61,14 +61,8 @@ static int wpa_derive_ptk(struct wpa_state_machine *sm, const u8 *snonce,
 			  struct wpa_ptk *ptk, int force_sha256,
 			  u8 *pmk_r0, u8 *pmk_r1, u8 *pmk_r0_name,
 			  size_t *key_len, bool no_kdk);
-static void wpa_group_get(struct wpa_authenticator *wpa_auth,
-			  struct wpa_group *group);
-static void wpa_group_put(struct wpa_authenticator *wpa_auth,
-			  struct wpa_group *group);
-#ifdef CONFIG_IEEE80211BE
-static void wpa_group_put_vlan(struct wpa_authenticator *wpa_auth,
-			       int vlan_id);
-#endif /* CONFIG_IEEE80211BE */
+static void wpa_group_get(struct wpa_group *group);
+static void wpa_group_put(struct wpa_group *group);
 static int ieee80211w_kde_len(struct wpa_state_machine *sm);
 static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos);
 static int wpa_group_update_gtk(struct wpa_authenticator *wpa_auth,
@@ -106,6 +100,25 @@ static const u8 * wpa_auth_get_spa(const struct wpa_state_machine *sm)
 }
 
 
+#ifdef CONFIG_IEEE80211BE
+static struct wpa_group *
+wpa_auth_link_vlan_group(struct wpa_authenticator *wpa_auth, int vlan_id)
+{
+	struct wpa_group *group;
+
+	for (group = wpa_auth->group; group; group = group->next) {
+		if (group->vlan_id == vlan_id)
+			return group;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "WPA: No group state machine for VLAN ID %d on link %u",
+		   vlan_id, wpa_auth->link_id);
+	return NULL;
+}
+#endif /* CONFIG_IEEE80211BE */
+
+
 static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
 {
 #ifdef CONFIG_IEEE80211BE
@@ -117,12 +130,12 @@ static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
 
 #ifdef CONFIG_IEEE80211BE
 	for_each_sm_auth(sm, link_id) {
-		struct wpa_authenticator *partner_auth =
-			sm->mld_links[link_id].wpa_auth;
 		struct wpa_group *partner_group =
-			wpa_select_vlan_wpa_group(partner_auth->group,
-						  sm->group->vlan_id);
-		partner_group->GKeyDoneStations--;
+			wpa_auth_link_vlan_group(sm->mld_links[link_id].wpa_auth,
+						 sm->group->vlan_id);
+
+		if (partner_group)
+			partner_group->GKeyDoneStations--;
 	}
 #endif /* CONFIG_IEEE80211BE */
 }
@@ -130,10 +143,18 @@ static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
 
 #ifdef CONFIG_IEEE80211BE
 
+static void wpa_release_link_group(struct mld_link *link)
+{
+	if (!link->group)
+		return;
+	wpa_group_put(link->group);
+	link->group = NULL;
+}
+
+
 void wpa_release_link_auth_ref(struct wpa_state_machine *sm, u8 link_id,
 			       bool rejected)
 {
-	struct wpa_authenticator *wpa_auth;
 	struct mld_link *link;
 
 	if (!sm || link_id >= MAX_NUM_MLD_LINKS)
@@ -143,12 +164,9 @@ void wpa_release_link_auth_ref(struct wpa_state_machine *sm, u8 link_id,
 	if (link->valid) {
 		link->valid = false;
 		link->rejected = rejected;
-		wpa_auth = link->wpa_auth;
-		if (wpa_auth) {
-			link->wpa_auth = NULL;
-			wpa_group_put_vlan(wpa_auth, sm->group->vlan_id);
-		}
+		link->wpa_auth = NULL;
 	}
+	wpa_release_link_group(link);
 }
 
 
@@ -540,7 +558,7 @@ static void wpa_rekey_all_groups(struct wpa_authenticator *wpa_auth)
 		wpa_printf(MSG_DEBUG, "GTK rekey start for authenticator ("
 			   MACSTR "), group vlan %d",
 			   MAC2STR(wpa_auth->addr), group->vlan_id);
-		wpa_group_get(wpa_auth, group);
+		wpa_group_get(group);
 
 		group->GTKReKey = true;
 		do {
@@ -549,7 +567,7 @@ static void wpa_rekey_all_groups(struct wpa_authenticator *wpa_auth)
 		} while (group->changed);
 
 		next = group->next;
-		wpa_group_put(wpa_auth, group);
+		wpa_group_put(group);
 		group = next;
 	}
 }
@@ -563,11 +581,11 @@ static void wpa_update_all_gtks(struct wpa_authenticator *wpa_auth)
 
 	group = wpa_auth->group;
 	while (group) {
-		wpa_group_get(wpa_auth, group);
+		wpa_group_get(group);
 
 		wpa_group_update_gtk(wpa_auth, group);
 		next = group->next;
-		wpa_group_put(wpa_auth, group);
+		wpa_group_put(group);
 		group = next;
 	}
 }
@@ -752,6 +770,7 @@ static struct wpa_group * wpa_group_init(struct wpa_authenticator *wpa_auth,
 	if (!group)
 		return NULL;
 
+	group->wpa_auth = wpa_auth;
 	group->GTKAuthenticator = true;
 	group->vlan_id = vlan_id;
 	group->GTK_len = wpa_cipher_key_len(wpa_auth->conf.wpa_group);
@@ -1065,7 +1084,7 @@ wpa_auth_sta_init(struct wpa_authenticator *wpa_auth, const u8 *addr,
 
 	sm->wpa_auth = wpa_auth;
 	sm->group = wpa_auth->group;
-	wpa_group_get(sm->wpa_auth, sm->group);
+	wpa_group_get(sm->group);
 #ifdef CONFIG_IEEE80211BE
 	sm->mld_assoc_link_id = -1;
 #endif /* CONFIG_IEEE80211BE */
@@ -1208,16 +1227,13 @@ static void wpa_free_sta_sm(struct wpa_state_machine *sm)
 	os_free(sm->rsnxe);
 	os_free(sm->rsn_selection);
 #ifdef CONFIG_IEEE80211BE
-	for_each_sm_auth(sm, link_id) {
-		struct wpa_authenticator *wpa_auth;
-
-		wpa_auth = sm->mld_links[link_id].wpa_auth;
+	for (link_id = 0; link_id < MAX_NUM_MLD_LINKS; link_id++) {
 		sm->mld_links[link_id].wpa_auth = NULL;
 		sm->mld_links[link_id].valid = false;
-		wpa_group_put_vlan(wpa_auth, sm->group->vlan_id);
+		wpa_release_link_group(&sm->mld_links[link_id]);
 	}
 #endif /* CONFIG_IEEE80211BE */
-	wpa_group_put(sm->wpa_auth, sm->group);
+	wpa_group_put(sm->group);
 #ifdef CONFIG_DPP2
 	wpabuf_clear_free(sm->dpp_z);
 #endif /* CONFIG_DPP2 */
@@ -4456,8 +4472,20 @@ void wpa_auth_ml_get_key_info(struct wpa_authenticator *a,
 		   "MLD: Get group key info: link_id=%u, IGTK=%u, BIGTK=%u VLAN ID:%d",
 		   info->link_id, mgmt_frame_prot, beacon_prot, vlan_id);
 
-	if (vlan_id)
-		gsm = wpa_select_vlan_wpa_group(gsm, vlan_id);
+	if (vlan_id) {
+		gsm = wpa_auth_link_vlan_group(a, vlan_id);
+		if (!gsm) {
+			wpa_printf(MSG_INFO,
+				   "MLD: No group keys for VLAN ID %d on link %u",
+				   vlan_id, info->link_id);
+			info->gtk = NULL;
+			info->gtk_len = 0;
+			info->igtk = NULL;
+			info->igtk_len = 0;
+			info->bigtk = NULL;
+			return;
+		}
+	}
 
 	info->gtkidx = gsm->GN & 0x03;
 	info->gtk = gsm->GTK[gsm->GN - 1];
@@ -6060,10 +6088,9 @@ static int wpa_group_update_sta(struct wpa_state_machine *sm, void *ctx)
 			continue;
 		if (!sm->mld_links[link_id].wpa_auth)
 			continue;
-		g = wpa_select_vlan_wpa_group(
-			sm->mld_links[link_id].wpa_auth->group,
-			sm->group->vlan_id);
-		if (g == ctx) {
+		g = wpa_auth_link_vlan_group(sm->mld_links[link_id].wpa_auth,
+					     sm->group->vlan_id);
+		if (g && g == ctx) {
 			group = g;
 			wpa_auth = sm->mld_links[link_id].wpa_auth;
 			break;
@@ -6109,12 +6136,12 @@ static int wpa_group_update_sta(struct wpa_state_machine *sm, void *ctx)
 	sm->group->GKeyDoneStations++;
 #ifdef CONFIG_IEEE80211BE
 	for_each_sm_auth(sm, link_id) {
-		struct wpa_authenticator *partner_auth =
-			sm->mld_links[link_id].wpa_auth;
 		struct wpa_group *partner_group =
-			wpa_select_vlan_wpa_group(partner_auth->group,
-						  sm->group->vlan_id);
-		partner_group->GKeyDoneStations++;
+			wpa_auth_link_vlan_group(sm->mld_links[link_id].wpa_auth,
+						 sm->group->vlan_id);
+
+		if (partner_group)
+			partner_group->GKeyDoneStations++;
 	}
 #endif /* CONFIG_IEEE80211BE */
 
@@ -6462,9 +6489,11 @@ static void wpa_group_sm_step_links(struct wpa_state_machine *sm)
 		struct wpa_authenticator *partner_auth =
 			sm->mld_links[link_id].wpa_auth;
 		struct wpa_group *partner_group =
-			wpa_select_vlan_wpa_group(partner_auth->group,
-						  sm->group->vlan_id);
-		wpa_group_sm_step(partner_auth, partner_group);
+			wpa_auth_link_vlan_group(partner_auth,
+						 sm->group->vlan_id);
+
+		if (partner_group)
+			wpa_group_sm_step(partner_auth, partner_group);
 	}
 #endif /* CONFIG_IEEE80211BE */
 }
@@ -7187,11 +7216,10 @@ static void wpa_group_free(struct wpa_authenticator *wpa_auth,
 
 
 /* Increase the reference counter for group */
-static void wpa_group_get(struct wpa_authenticator *wpa_auth,
-			  struct wpa_group *group)
+static void wpa_group_get(struct wpa_group *group)
 {
 	/* Skip the special first group */
-	if (wpa_auth->group == group)
+	if (group->wpa_auth->group == group)
 		return;
 
 	group->references++;
@@ -7199,30 +7227,17 @@ static void wpa_group_get(struct wpa_authenticator *wpa_auth,
 
 
 /* Decrease the reference counter and maybe free the group */
-static void wpa_group_put(struct wpa_authenticator *wpa_auth,
-			  struct wpa_group *group)
+static void wpa_group_put(struct wpa_group *group)
 {
 	/* Skip the special first group */
-	if (wpa_auth->group == group)
+	if (group->wpa_auth->group == group)
 		return;
 
 	group->references--;
 	if (group->references)
 		return;
-	wpa_group_free(wpa_auth, group);
+	wpa_group_free(group->wpa_auth, group);
 }
-
-
-#ifdef CONFIG_IEEE80211BE
-static void wpa_group_put_vlan(struct wpa_authenticator *wpa_auth,
-			       int vlan_id)
-{
-	struct wpa_group *vlan_group =
-		wpa_select_vlan_wpa_group(wpa_auth->group, vlan_id);
-
-	wpa_group_put(wpa_auth, vlan_group);
-}
-#endif /* CONFIG_IEEE80211BE */
 
 
 /*
@@ -7250,6 +7265,25 @@ wpa_auth_add_group(struct wpa_authenticator *wpa_auth, int vlan_id)
 }
 
 
+static bool wpa_group_restart_failed(struct wpa_authenticator *wpa_auth,
+				     struct wpa_group *group)
+{
+	if (group->wpa_group_state != WPA_GROUP_FATAL_FAILURE)
+		return true;
+
+	wpa_printf(MSG_DEBUG,
+		   "WPA: Re-initialize failed group state machine for VLAN ID %d",
+		   group->vlan_id);
+	group->GTKReKey = false;
+	group->GInit = true;
+	wpa_group_sm_step(wpa_auth, group);
+	group->GInit = false;
+	wpa_group_sm_step(wpa_auth, group);
+
+	return group->wpa_group_state != WPA_GROUP_FATAL_FAILURE;
+}
+
+
 /*
  * Enforce that the group state machine for the VLAN is running, increase
  * reference counter as interface is up. References might have been increased
@@ -7274,13 +7308,15 @@ int wpa_auth_ensure_group(struct wpa_authenticator *wpa_auth, int vlan_id)
 		group = wpa_auth_add_group(wpa_auth, vlan_id);
 		if (!group)
 			return -1;
+	} else if (group->num_setup_iface == 0) {
+		wpa_group_restart_failed(wpa_auth, group);
 	}
 
 	wpa_printf(MSG_DEBUG,
 		   "WPA: Ensure group state machine running for VLAN ID %d",
 		   vlan_id);
 
-	wpa_group_get(wpa_auth, group);
+	wpa_group_get(group);
 	group->num_setup_iface++;
 
 	if (group->wpa_group_state == WPA_GROUP_FATAL_FAILURE)
@@ -7336,7 +7372,7 @@ int wpa_auth_release_group(struct wpa_authenticator *wpa_auth, int vlan_id)
 		ret = -2;
 	}
 
-	wpa_group_put(wpa_auth, group);
+	wpa_group_put(group);
 
 	return ret;
 }
@@ -7363,10 +7399,24 @@ int wpa_auth_sta_set_vlan(struct wpa_state_machine *sm,
 			return -1;
 	}
 
+	if (vlan_id && group->num_setup_iface == 0 &&
+	    !wpa_group_restart_failed(wpa_auth, group))
+		return -1;
+
 #ifdef CONFIG_IEEE80211BE
 	if (sm->mld_assoc_link_id >= 0 &&
 	    (sm->mld_assoc_link_id != wpa_auth->link_id)) {
-		wpa_group_get(wpa_auth, group);
+		struct mld_link *link;
+
+		if (wpa_auth->link_id >= MAX_NUM_MLD_LINKS)
+			return -1;
+		link = &sm->mld_links[wpa_auth->link_id];
+
+		if (link->group == group)
+			return 0;
+		wpa_group_get(group);
+		wpa_release_link_group(link);
+		link->group = group;
 		return 0;
 	}
 #endif /* CONFIG_IEEE80211BE */
@@ -7381,8 +7431,8 @@ int wpa_auth_sta_set_vlan(struct wpa_state_machine *sm,
 		   " to use group state machine for VLAN ID %d",
 		   MAC2STR(wpa_auth_get_spa(sm)), vlan_id);
 
-	wpa_group_get(sm->wpa_auth, group);
-	wpa_group_put(sm->wpa_auth, sm->group);
+	wpa_group_get(group);
+	wpa_group_put(sm->group);
 	sm->group = group;
 
 	return 0;
@@ -7991,10 +8041,12 @@ void wpa_auth_set_ml_info(struct wpa_state_machine *sm,
 {
 #ifdef CONFIG_IEEE80211BE
 	unsigned int link_id;
+	struct mld_link old_links[MAX_NUM_MLD_LINKS];
 
 	if (!info)
 		return;
 
+	os_memcpy(old_links, sm->mld_links, sizeof(old_links));
 	os_memset(sm->mld_links, 0, sizeof(sm->mld_links));
 	sm->n_mld_affiliated_links = 0;
 
@@ -8042,6 +8094,35 @@ void wpa_auth_set_ml_info(struct wpa_state_machine *sm,
 				   MACSTR " on link id %d",
 				   MAC2STR(sm->wpa_auth->mld_addr),
 				   link_id);
+	}
+
+	for (link_id = 0; link_id < MAX_NUM_MLD_LINKS; link_id++) {
+		struct mld_link *old = &old_links[link_id];
+		struct mld_link *sm_link = &sm->mld_links[link_id];
+
+		if (!old->group)
+			continue;
+		if (sm_link->valid && link_id != mld_assoc_link_id &&
+		    sm_link->wpa_auth == old->group->wpa_auth) {
+			sm_link->group = old->group;
+		} else {
+			wpa_release_link_group(old);
+		}
+	}
+
+	for (link_id = 0; link_id < MAX_NUM_MLD_LINKS; link_id++) {
+		struct mld_link *sm_link = &sm->mld_links[link_id];
+
+		if (!sm_link->valid || !sm_link->wpa_auth ||
+		    link_id == mld_assoc_link_id ||
+		    (sm_link->group &&
+		     sm_link->group->vlan_id == sm->group->vlan_id))
+			continue;
+		if (wpa_auth_sta_set_vlan(sm, sm_link->wpa_auth,
+					  sm->group->vlan_id) < 0)
+			wpa_printf(MSG_INFO,
+				   "MLD: Failed to set up group for VLAN ID %d on link %u",
+				   sm->group->vlan_id, link_id);
 	}
 #endif /* CONFIG_IEEE80211BE */
 }
@@ -8121,7 +8202,7 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	if (is_ml) {
 #ifdef CONFIG_IEEE80211BE
 		kde = wpa_auth_ml_group_kdes(sm, kde, KDE_ALL_LINKS);
-		kde_len = wpa_auth_ml_group_kdes_len(sm, KDE_ALL_LINKS);
+		kde_len = kde - buf;
 #endif /* CONFIG_IEEE80211BE */
 	} else {
 		gtk = gsm->GTK[gsm->GN - 1];
