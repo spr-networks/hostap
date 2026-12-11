@@ -20,6 +20,7 @@
 #include "dbus/dbus_new.h"
 #include "rsn_supp/wpa.h"
 #include "rsn_supp/pmksa_cache.h"
+#include "eapol_supp/eapol_supp_sm.h"
 #include "fst/fst.h"
 #include "crypto/tls.h"
 #include "bss.h"
@@ -412,18 +413,21 @@ void wpas_notify_network_removed(struct wpa_supplicant *wpa_s,
 		wpa_s->next_ssid = NULL;
 	if (wpa_s->last_ssid == ssid)
 		wpa_s->last_ssid = NULL;
-	if (wpa_s->current_ssid == ssid)
+	if (wpa_s->current_ssid == ssid) {
 		wpa_s->current_ssid = NULL;
+		wpa_sm_set_config(wpa_s->wpa, NULL);
+		eapol_sm_notify_config(wpa_s->eapol, NULL, NULL);
+	}
 	if (wpa_s->ml_connect_probe_ssid == ssid) {
 		wpa_s->ml_connect_probe_ssid = NULL;
 		wpa_s->ml_connect_probe_bss = NULL;
 	}
 	if (wpa_s->connect_without_scan == ssid)
 		wpa_s->connect_without_scan = NULL;
-#if defined(CONFIG_SME) && defined(CONFIG_SAE)
+#ifdef CONFIG_SME
 	if (wpa_s->sme.ext_auth_wpa_ssid == ssid)
 		wpa_s->sme.ext_auth_wpa_ssid = NULL;
-#endif /* CONFIG_SME && CONFIG_SAE */
+#endif /* CONFIG_SME */
 	if (wpa_s->wpa) {
 		if ((wpa_key_mgmt_sae(ssid->key_mgmt) &&
 		     (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SAE_OFFLOAD_STA)) ||
@@ -1101,11 +1105,18 @@ void wpas_notify_hs20_t_c_acceptance(struct wpa_supplicant *wpa_s,
 #if defined(CONFIG_NAN) || defined(CONFIG_NAN_USD)
 
 void wpas_notify_nan_discovery_result(struct wpa_supplicant *wpa_s,
-				      struct nan_discovery_result *res)
+				      struct nan_discovery_result *res,
+				      bool pairing_setup,
+				      bool pairing_cache,
+				      bool pairing_verification,
+				      u16 pbm,
+				      const u8 *nonce,
+				      const u8 *tag)
 {
 	char *ssi_hex, *pmkid_hex = NULL;
 	char *cipher_suites_str = NULL;
 	char proxied[100];
+	char max_ssi[30];
 	const char *locale;
 	const char *vendor;
 	const char *model;
@@ -1173,9 +1184,15 @@ err:
 	else
 		proxied[0] = '\0';
 
+	if (res->peer_max_ssi_len)
+		os_snprintf(max_ssi, sizeof(max_ssi), " max_ssi_len=%u",
+			    res->peer_max_ssi_len);
+	else
+		max_ssi[0] = '\0';
+
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_DISCOVERY_RESULT
 		       "subscribe_id=%d publish_id=%d address=" MACSTR
-		       " fsd=%d fsd_gas=%d srv_proto_type=%u ssi=%s%s%s%s%s pairing_setup_supp=%d npk_nik_caching_supp=%d pbm=0x%04x data_path=%d%s%s%s%s%s%s%s%s%s",
+		       " fsd=%d fsd_gas=%d srv_proto_type=%u ssi=%s%s%s%s%s pairing_setup_supp=%d npk_nik_caching_supp=%d pbm=0x%04x data_path=%d%s%s%s%s%s%s%s%s%s%s",
 		       res->subscribe_id, res->peer_publish_id,
 		       MAC2STR(res->peer_addr),
 		       res->fsd, res->fsd_gas, res->srv_proto_type, ssi_hex,
@@ -1184,7 +1201,7 @@ err:
 		       cipher_suites_str ? " cipher_suites=" : "",
 		       cipher_suites_str ? cipher_suites_str : "",
 		       res->pairing_setup_supp, res->npk_nik_caching_supp,
-		       res->pbm, res->data_path, proxied,
+		       res->pbm, res->data_path, proxied, max_ssi,
 		       res->psi_locale ? " locale=" : "", locale,
 		       res->psi_vendor_name ? " vendorName=" : "", vendor,
 		       res->psi_model_name ? " modelName=" : "", model,
@@ -1382,7 +1399,8 @@ out:
 void wpas_notify_nan_pairing_request(struct wpa_supplicant *wpa_s,
 				     const u8 *peer_nmi, u8 csid,
 				     u8 instance_id, int key_mgmt,
-				     bool verify)
+				     bool verify, const u8 *nonce,
+				     const u8 *tag)
 {
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_PAIRING_REQUEST
 		       "peer_nmi=" MACSTR
@@ -1390,6 +1408,19 @@ void wpas_notify_nan_pairing_request(struct wpa_supplicant *wpa_s,
 		       MAC2STR(peer_nmi), csid, instance_id,
 		       wpa_key_mgmt_txt(key_mgmt, WPA_PROTO_RSN),
 		       verify);
+}
+
+
+void wpas_notify_nan_pkr_update(struct wpa_supplicant *wpa_s,
+				const u8 *peer_nmi, const u8 *iik,
+				bool revoked)
+{
+	char iik_hex[2 * NAN_IIK_LEN + 1];
+
+	wpa_snprintf_hex(iik_hex, sizeof(iik_hex), iik, NAN_IIK_LEN);
+	wpa_msg_global(wpa_s, MSG_INFO, NAN_PKR_UPDATE "addr=" MACSTR
+		       " iik=%s revoked=%d",
+		       MAC2STR(peer_nmi), iik_hex, revoked);
 }
 
 #endif /* CONFIG_PASN */
@@ -1451,7 +1482,8 @@ void wpas_notify_nan_ndp_connected(struct wpa_supplicant *wpa_s,
 				   const u8 *local_ndi,
 				   const u8 *peer_ndi,
 				   const u8 *ssi, size_t ssi_len,
-				   const u8 *interface_id)
+				   const u8 *interface_id,
+				   u8 trans_proto, u16 trans_port)
 {
 	char *ssi_hex = NULL, *interface_id_hex = NULL;
 
@@ -1477,11 +1509,13 @@ void wpas_notify_nan_ndp_connected(struct wpa_supplicant *wpa_s,
 
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_NDP_CONNECTED "peer=" MACSTR
 		       " ndp_id=%u local_ndi=" MACSTR
-		       " peer_ndi=" MACSTR " ssi=%s interface_id=%s",
+		       " peer_ndi=" MACSTR " ssi=%s interface_id=%s"
+		       " trans_port=%u trans_proto=0x%02x",
 		       MAC2STR(peer_nmi), ndp_id,
 		       MAC2STR(local_ndi), MAC2STR(peer_ndi),
 		       ssi_hex ? ssi_hex : "",
-		       interface_id ? interface_id_hex : "");
+		       interface_id ? interface_id_hex : "",
+		       trans_port, trans_proto);
 
 	os_free(ssi_hex);
 	os_free(interface_id_hex);
@@ -1511,6 +1545,43 @@ void wpas_notify_nan_cluster_join(struct wpa_supplicant *wpa_s,
 {
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_CLUSTER_JOIN "cluster_id=" MACSTR
 		       " new=%d", MAC2STR(cluster_id), new_cluster);
+}
+
+
+void wpas_notify_nan_cm_terminated(struct wpa_supplicant *wpa_s,
+				   const u8 *peer_nmi, enum nan_cm_sa type,
+				   const u8 *init_ndi, const u8 *resp_ndi,
+				   bool locally_generated)
+{
+	static const char * const sa_str[] = {
+		[NAN_CM_SA_NPKSA] = "npksa",
+		[NAN_CM_SA_NM_TKSA] = "nm_tksa",
+		[NAN_CM_SA_ND_TKSA] = "nd_tksa",
+	};
+
+	if (type == NAN_CM_SA_ND_TKSA)
+		wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_TERMINATED
+			       "addr=" MACSTR " sa=%s init_ndi=" MACSTR
+			       " resp_ndi=" MACSTR " locally_generated=%d",
+			       MAC2STR(peer_nmi), sa_str[type],
+			       MAC2STR(init_ndi), MAC2STR(resp_ndi),
+			       locally_generated);
+	else
+		wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_TERMINATED
+			       "addr=" MACSTR " sa=%s locally_generated=%d",
+			       MAC2STR(peer_nmi), sa_str[type],
+			       locally_generated);
+}
+
+
+void wpas_notify_nan_cm_nd_tk_rekeyed(struct wpa_supplicant *wpa_s,
+				      const u8 *peer_nmi, u8 ndp_id,
+				      const u8 *init_ndi, const u8 *resp_ndi)
+{
+	wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_ND_TK_REKEYED
+		       "addr=" MACSTR " ndp_id=%u init_ndi=" MACSTR
+		       " resp_ndi=" MACSTR, MAC2STR(peer_nmi), ndp_id,
+		       MAC2STR(init_ndi), MAC2STR(resp_ndi));
 }
 
 
@@ -1581,6 +1652,46 @@ void wpas_notify_nan_stopped(struct wpa_supplicant *wpa_s)
 {
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_STOPPED "ifname=%s",
 		       wpa_s->ifname);
+}
+
+void wpas_notify_idp_request(struct wpa_supplicant *wpa_s,
+			     const u8 *peer_addr, const char *role)
+{
+	wpa_msg_global(wpa_s, MSG_INFO,
+		       IDP_EVENT_REQUEST "peer=" MACSTR " role=%s",
+		       MAC2STR(peer_addr), role);
+}
+
+
+void wpas_notify_idp_negotiation_success(struct wpa_supplicant *wpa_s,
+					 const u8 *peer_addr)
+{
+	wpa_msg_global(wpa_s, MSG_INFO,
+		       IDP_EVENT_NEGOTIATION_SUCCESS "peer=" MACSTR,
+		       MAC2STR(peer_addr));
+}
+
+
+void wpas_notify_idp_established(struct wpa_supplicant *wpa_s,
+				 const char *role, const u8 *peer_nmi,
+				 const u8 *peer_iface_mac_addr)
+{
+	wpa_msg_global(wpa_s, MSG_INFO,
+		       IDP_EVENT_ESTABLISHED "role=%s peer=" MACSTR
+		       " mac_addr=" MACSTR,
+		       role, MAC2STR(peer_nmi), MAC2STR(peer_iface_mac_addr));
+}
+
+
+void wpas_notify_idp_term_request(struct wpa_supplicant *wpa_s,
+				  const u8 *peer_addr,
+				  unsigned int session_id,
+				  u8 reason, u8 mode, u8 ndp)
+{
+	wpa_msg_global(wpa_s, MSG_INFO,
+		       IDP_EVENT_TERM_REQUEST
+		       "peer=" MACSTR " session=%u reason=%d mode=%d ndp=%d",
+		       MAC2STR(peer_addr), session_id, reason, mode, ndp);
 }
 
 #endif /* CONFIG_NAN || CONFIG_NAN_USD */

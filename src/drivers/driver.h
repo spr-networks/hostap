@@ -1480,6 +1480,22 @@ struct wpa_driver_associate_params {
 	 * in case the target AP supports security profiles.
 	 */
 	bool security_profile_active;
+
+	/**
+	 * sec_profiles - Enabled security profile bitmap
+	 *
+	 * Bit N indicates that security profile number N (IEEE P802.11bn/D2.1,
+	 * 9.4.2.369) is enabled for the network configuration. An all-zero
+	 * bitmap indicates that no security profile is explicitly configured
+	 * and the driver derives the applicable profiles from the RSN
+	 * parameters. NULL when security_profile_active is false.
+	 */
+	const u8 *sec_profiles;
+
+	/**
+	 * sec_profiles_len - Length of sec_profiles in octets
+	 */
+	size_t sec_profiles_len;
 };
 
 enum hide_ssid {
@@ -2299,6 +2315,8 @@ struct nan_capa {
 #define WPA_DRIVER_FLAGS_NAN_SUPPORT_NDP		0x00000008
 /** Driver supports NAN beacon protection */
 #define WPA_DRIVER_FLAGS_NAN_SUPPORT_BEACON_PROT	0x00000010
+/** Driver supports NAN instant communication */
+#define WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM	0x00000020
 	u32 drv_flags;
 	u8 num_radios;
 	u8 sched_chans;
@@ -2363,6 +2381,8 @@ struct wpa_driver_capa {
 #define WPA_DRIVER_CAPA_KEY_MGMT_SAE_EXT_KEY	0x01000000
 #define WPA_DRIVER_CAPA_KEY_MGMT_FT_SAE_EXT_KEY	0x02000000
 #define WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA384	0x04000000
+#define WPA_DRIVER_CAPA_KEY_MGMT_802_1X_PQC	0x08000000
+#define WPA_DRIVER_CAPA_KEY_MGMT_FT_802_1X_PQC	0x10000000
 	/** Bitfield of supported key management suites */
 	unsigned int key_mgmt;
 	unsigned int key_mgmt_iftype[WPA_IF_MAX];
@@ -2793,9 +2813,20 @@ struct wpa_driver_capa {
 		bool pd_support;
 	} ranging_type;
 
+	/* Maximum length of an MMPDU on the RX path. 0 indicates that this is
+	 * unknown */
+	size_t max_mmpdu_len_rx;
+
 #ifdef CONFIG_NAN
 	struct nan_capa nan_capa;
 #endif /* CONFIG_NAN */
+
+	/*
+	 * Security profile bitmap reported by the driver. Bit N indicates
+	 * support for security profile N. Valid only when
+	 * WPA_DRIVER_FLAGS2_SECURITY_PROFILE is set.
+	 */
+	u8 supported_sec_profiles[SEC_PROF_MAX / 8 + 1];
 };
 
 
@@ -3267,6 +3298,9 @@ enum wpa_drv_update_connect_params_mask {
 	WPA_DRV_UPDATE_AUTH_TYPE	= BIT(2),
 };
 
+/* No security profile number indicated by the driver. */
+#define SEC_PROF_NONE			(-1)
+
 /**
  * struct external_auth - External authentication trigger parameters
  *
@@ -3296,6 +3330,9 @@ enum wpa_drv_update_connect_params_mask {
  * @kck: Key Confirmation Key (KCK) to pass to driver for IEEE 802.1X
  *	Authentication offload
  * @kck_len: Length of the KCK
+ * @sec_profile: Security profile number selected by the driver for the
+ *	current authentication session, %SEC_PROF_NONE if the driver did
+ *	not indicate one.
  */
 struct external_auth {
 	enum {
@@ -3319,6 +3356,7 @@ struct external_auth {
 
 	const u8 *kck;
 	size_t kck_len;
+	int sec_profile;
 };
 
 #define WPAS_MAX_PASN_PEERS 10
@@ -3482,6 +3520,7 @@ struct nan_band_config {
  * @master_pref: Master preference for the cluster
  * @dual_band: Dual band operation enabled
  * @enable_dw_notif: Enable discovery window notifications
+ * @instant_comm: Enable NAN instant communication mode
  * @cluster_id: Cluster ID for the NAN cluster
  * @scan_period: Period for NAN scan in seconds
  * @scan_dwell_time: Dwell time for NAN scan in TUs per channel
@@ -3497,6 +3536,7 @@ struct nan_cluster_config {
 	u8 master_pref;
 	u8 dual_band;
 	bool enable_dw_notif;
+	bool instant_comm;
 
 	u8 cluster_id[ETH_ALEN];
 	u16 scan_period;
@@ -3543,6 +3583,8 @@ struct nan_schedule_config {
 	 *     on the channel.
 	 * @rx_nss: Number of spatial streams supported for RX on the
 	 *     channel
+	 * @no_evacuate: The channel must not be evacuated for concurrent
+	 *     operations
 	 * @chan_entry: Channel Entry as defined in Wi-Fi Aware spec v4.0,
 	 *     Table 100 (Channel Entry format for the NAN Availability
 	 *     attribute).
@@ -3558,6 +3600,7 @@ struct nan_schedule_config {
 		int bandwidth;
 		struct wpabuf *time_bitmap;
 		u8 rx_nss;
+		bool no_evacuate;
 
 		u8 chan_entry[6];
 	} channels[MAX_NUM_NAN_SCHEDULE_CHANNELS];
@@ -4990,6 +5033,7 @@ struct wpa_driver_ops {
 	 * @kck: Current KCK
 	 * @kck_len: KCK length in octets
 	 * @replay_ctr: Current EAPOL-Key Replay Counter
+	 * @key_mgmt: Selected key management suite
 	 *
 	 * This optional function can be used to provide information for the
 	 * driver/firmware to process EAPOL-Key frames in Group Key Handshake
@@ -4997,7 +5041,7 @@ struct wpa_driver_ops {
 	 */
 	void (*set_rekey_info)(void *priv, const u8 *kek, size_t kek_len,
 			       const u8 *kck, size_t kck_len,
-			       const u8 *replay_ctr);
+			       const u8 *replay_ctr, int key_mgmt);
 
 	/**
 	 * sta_assoc - Station association indication
@@ -5636,6 +5680,14 @@ struct wpa_driver_ops {
 	int (*set_tdls_mode)(void *priv, int tdls_external_control);
 
 	/**
+	 * set_twt_concurrency - Enable or disable TWT concurrency
+	 * @priv: Private driver interface data
+	 * @enable: 1 = enable, 0 = disable
+	 * Returns: 0 on success, -1 on failure
+	 */
+	int (*set_twt_concurrency)(void *priv, int enable);
+
+	/**
 	 * get_bss_transition_status - Get candidate BSS's transition status
 	 * @priv: Private driver interface data
 	 * @params: Candidate BSS list
@@ -5986,6 +6038,21 @@ struct wpa_driver_ops {
 					u16 max_chan_switch_time,
 					const struct wpabuf *ulw,
 					struct nan_peer_schedule_config *sched);
+
+	/**
+	 * nan_set_non_evac_channels - Set NAN non-evacuable channels
+	 * @priv: Private driver interface data
+	 * @conf: NAN schedule configuration. Channels whose %no_evacuate flag
+	 *	is set are reported to the kernel as non-evacuable; the reported
+	 *	list replaces the previous set of non-evacuable channels.
+	 * Returns 0 on success, -1 on failure
+	 *
+	 * This command sets the list of local schedule channels that must not
+	 * be evacuated for concurrent operations. It should be executed on the
+	 * NAN device interface after the local schedule has been configured.
+	 */
+	int (*nan_set_non_evac_channels)(void *priv,
+					 struct nan_schedule_config *conf);
 #endif /* CONFIG_NAN */
 
 #ifdef CONFIG_PR
@@ -7887,6 +7954,7 @@ union wpa_event_data {
 			u8 availability_window;
 			u32 band_width;
 			u32 preamble;
+			u32 ranging_freq;
 			bool is_delayed_lmr;
 			/* Flag indicating if FTM data is present */
 			bool has_data;

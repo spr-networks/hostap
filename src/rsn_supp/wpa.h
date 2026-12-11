@@ -173,6 +173,7 @@ struct rsn_supp_config {
 	const u8 *fils_cache_id;
 	int beacon_prot;
 	bool force_kdk_derivation;
+	bool disable_pmksa_caching;
 };
 
 struct wpa_sm_link {
@@ -282,6 +283,8 @@ void wpa_sm_pmksa_cache_flush(struct wpa_sm *sm, void *network_ctx);
 void wpa_sm_pmksa_cache_flush_addr(struct wpa_sm *sm, void *network_ctx,
 				   const u8 *addr);
 void wpa_sm_external_pmksa_cache_flush(struct wpa_sm *sm, void *network_ctx);
+void wpa_sm_pmksa_cache_update_spa(struct wpa_sm *sm, void *network_ctx,
+				   const u8 *spa, bool flush_others);
 
 int wpa_sm_get_p2p_ip_addr(struct wpa_sm *sm, u8 *buf);
 
@@ -294,11 +297,26 @@ int wpa_sm_get_cached_tk(struct wpa_sm *sm, u8 *tk, size_t *tk_len);
 int wpa_fils_is_completed(struct wpa_sm *sm);
 bool wpa_eppke_is_completed(struct wpa_sm *sm);
 bool wpa_eap_over_auth_frame_is_completed(struct wpa_sm *sm);
+void wpa_sm_clear_enc_assoc_completed(struct wpa_sm *sm);
 void wpa_sm_pmksa_cache_reconfig(struct wpa_sm *sm);
 int wpa_sm_set_mlo_params(struct wpa_sm *sm, const struct wpa_sm_mlo *mlo);
 void wpa_sm_set_driver_bss_selection(struct wpa_sm *sm,
 				     bool driver_bss_selection);
 bool wpa_sm_uses_spp_amsdu(struct wpa_sm *sm);
+struct rsn_pmksa_cache * wpa_sm_get_pmksa_cache(struct wpa_sm *sm);
+void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
+			  struct rsn_pmksa_cache_entry *entry);
+const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm);
+struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
+						u64 timestamp);
+void wpa_sm_set_last_kck(struct wpa_sm *sm, const u8 *kck, size_t kck_len,
+			 int key_mgmt, size_t pmk_len, const u8 *aa,
+			 int hash_alg, int pairwise_cipher);
+int wpa_sm_install_mlo_group_keys(struct wpa_sm *sm, const u8 *key_data,
+				  size_t key_data_len, u16 added_links_bitmap);
+bool wpa_sm_pmksa_privacy_supported(struct wpa_sm *sm);
+const u8 * wpa_sm_get_pmk(struct wpa_sm *sm, const u8 *addr, const u8 *pmkid,
+			  size_t *pmk_len);
 
 #else /* CONFIG_NO_WPA */
 
@@ -416,6 +434,13 @@ static inline int wpa_sm_set_ap_rsne_override_2(struct wpa_sm *sm, const u8 *ie,
 
 static inline int wpa_sm_set_ap_rsnxe_override(struct wpa_sm *sm, const u8 *ie,
 					       size_t len)
+{
+	return -1;
+}
+
+static inline int
+wpa_sm_set_security_profile(struct wpa_sm *sm,
+			    const struct security_profile_entry *sp)
 {
 	return -1;
 }
@@ -540,12 +565,21 @@ static inline void wpa_sm_pmksa_cache_flush(struct wpa_sm *sm,
 {
 }
 
+static inline void wpa_sm_pmksa_cache_update_spa(struct wpa_sm *sm,
+						 void *network_ctx,
+						 const u8 *spa,
+						 bool flush_others)
+{
+}
+
 static inline void wpa_sm_set_rx_replay_ctr(struct wpa_sm *sm,
 					    const u8 *rx_replay_counter)
 {
 }
 
-static inline void wpa_sm_set_ptk_kck_kek(struct wpa_sm *sm, const u8 *ptk_kck,
+static inline void wpa_sm_set_ptk_kck_kek(struct wpa_sm *sm,
+					  enum rsn_hash_alg hash,
+					  const u8 *ptk_kck,
 					  size_t ptk_kck_len,
 					  const u8 *ptk_kek, size_t ptk_kek_len)
 {
@@ -566,6 +600,10 @@ static inline bool wpa_eap_over_auth_frame_is_completed(struct wpa_sm *sm)
 	return false;
 }
 
+static inline void wpa_sm_clear_enc_assoc_completed(struct wpa_sm *sm)
+{
+}
+
 static inline void wpa_sm_pmksa_cache_reconfig(struct wpa_sm *sm)
 {
 }
@@ -584,6 +622,47 @@ static inline void wpa_sm_set_driver_bss_selection(struct wpa_sm *sm,
 static inline bool wpa_sm_uses_spp_amsdu(struct wpa_sm *sm)
 {
 	return false;
+}
+
+static inline struct rsn_pmksa_cache * wpa_sm_get_pmksa_cache(struct wpa_sm *sm)
+{
+	return NULL;
+}
+
+static inline void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
+					struct rsn_pmksa_cache_entry *entry)
+{
+}
+
+static inline const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm)
+{
+	return NULL;
+}
+
+static inline struct wpabuf *
+wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
+				u64 timestamp)
+{
+	return NULL;
+}
+
+static inline int wpa_sm_install_mlo_group_keys(struct wpa_sm *sm,
+						const u8 *key_data,
+						size_t key_data_len,
+						u16 added_links_bitmap)
+{
+	return -1;
+}
+
+static inline bool wpa_sm_pmksa_privacy_supported(struct wpa_sm *sm)
+{
+	return false;
+}
+
+static inline const u8 * wpa_sm_get_pmk(struct wpa_sm *sm, const u8 *addr,
+					const u8 *pmkid, size_t *pmk_len)
+{
+	return NULL;
 }
 
 #endif /* CONFIG_NO_WPA */
@@ -713,8 +792,8 @@ struct wpabuf * fils_build_assoc_req(struct wpa_sm *sm, const u8 **kek,
 				     const struct wpabuf **hlp,
 				     unsigned int num_hlp);
 int fils_process_assoc_resp(struct wpa_sm *sm, const u8 *resp, size_t len);
-int process_encrypted_assoc_resp(struct wpa_sm *sm, int link_id,
-				 const u8 *ies, size_t ies_len);
+int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
+				 u16 auth_alg, const u8 *ies, size_t ies_len);
 
 struct wpabuf * owe_build_assoc_req(struct wpa_sm *sm, u16 group);
 int owe_process_assoc_resp(struct wpa_sm *sm, const u8 *bssid,
@@ -724,16 +803,6 @@ void wpa_sm_set_reset_fils_completed(struct wpa_sm *sm, int set);
 void wpa_sm_set_fils_cache_id(struct wpa_sm *sm, const u8 *fils_cache_id);
 void wpa_sm_set_dpp_z(struct wpa_sm *sm, const struct wpabuf *z);
 void wpa_pasn_sm_set_caps(struct wpa_sm *sm, unsigned int flags2);
-struct rsn_pmksa_cache * wpa_sm_get_pmksa_cache(struct wpa_sm *sm);
-
-void wpa_sm_set_cur_pmksa(struct wpa_sm *sm,
-			  struct rsn_pmksa_cache_entry *entry);
-const u8 * wpa_sm_get_auth_addr(struct wpa_sm *sm);
-struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
-						u64 timestamp);
-int wpa_sm_install_mlo_group_keys(struct wpa_sm *sm, const u8 *key_data,
-				  size_t key_data_len, u16 added_links_bitmap);
-bool wpa_sm_pmksa_privacy_supported(struct wpa_sm *sm);
 
 void wpa_sm_set_802_1x_auth_caps(struct wpa_sm *sm, u64 flags2);
 

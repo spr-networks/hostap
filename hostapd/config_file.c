@@ -734,12 +734,11 @@ static int hostapd_config_parse_key_mgmt(int line, const char *value)
 	}
 
 	os_free(buf);
-	if (val == 0) {
-		wpa_printf(MSG_ERROR, "Line %d: no key_mgmt values "
-			   "configured.", line);
-		return -1;
-	}
 
+	/*
+	 * An empty list is allowed so that the AKM can be taken solely from
+	 * the configured security profiles.
+	 */
 	return val;
 }
 
@@ -2324,22 +2323,6 @@ fail:
 #endif /* CONFIG_DPP2 */
 
 
-static int get_hex_config(u8 *buf, size_t max_len, int line,
-			  const char *field, const char *val)
-{
-	size_t hlen = os_strlen(val), len = hlen / 2;
-	u8 tmp[EXT_CAPA_MAX_LEN];
-
-	os_memset(tmp, 0, EXT_CAPA_MAX_LEN);
-	if (hlen & 1 || len > EXT_CAPA_MAX_LEN || hexstr2bin(val, tmp, len)) {
-		wpa_printf(MSG_ERROR, "Line %d: Invalid %s", line, field);
-		return -1;
-	}
-	os_memcpy(buf, tmp, EXT_CAPA_MAX_LEN);
-	return 0;
-}
-
-
 #ifdef CONFIG_IEEE80211BE
 static int get_u16(const char *pos, int line, u16 *ret_val)
 {
@@ -2601,6 +2584,17 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->crl_reload_interval = atoi(pos);
 	} else if (os_strcmp(buf, "tls_session_lifetime") == 0) {
 		bss->tls_session_lifetime = atoi(pos);
+	} else if (os_strcmp(buf, "eap_peap_crypto_binding") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end || val < 0 || val > 2) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid eap_peap_crypto_binding '%s'",
+				   line, pos);
+			return 1;
+		}
+		bss->eap_peap_crypto_binding = val;
 	} else if (os_strcmp(buf, "tls_flags") == 0) {
 		bss->tls_flags = parse_tls_flags(pos);
 	} else if (os_strcmp(buf, "max_auth_rounds") == 0) {
@@ -2622,8 +2616,19 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 	} else if (os_strcmp(buf, "openssl_ecdh_curves") == 0) {
 		os_free(bss->openssl_ecdh_curves);
 		bss->openssl_ecdh_curves = os_strdup(pos);
+	} else if (os_strcmp(buf, "openssl_sigalgs") == 0) {
+		os_free(bss->openssl_sigalgs);
+		bss->openssl_sigalgs = os_strdup(pos);
 	} else if (os_strcmp(buf, "fragment_size") == 0) {
-		bss->fragment_size = atoi(pos);
+		int val = atoi(pos);
+
+		if (val < 0 || val > 65535) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid fragment_size value",
+				   line);
+			return 1;
+		}
+		bss->fragment_size = val;
 #ifdef EAP_SERVER_FAST
 	} else if (os_strcmp(buf, "pac_opaque_encr_key") == 0) {
 		os_free(bss->pac_opaque_encr_key);
@@ -3088,8 +3093,7 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 			return 1;
 		if (hexstr2bin(pos, bss->ssid.wpa_psk->psk, PMK_LEN) ||
 		    pos[PMK_LEN * 2] != '\0') {
-			wpa_printf(MSG_ERROR, "Line %d: Invalid PSK '%s'.",
-				   line, pos);
+			wpa_printf(MSG_ERROR, "Line %d: Invalid PSK", line);
 			hostapd_config_clear_wpa_psk(&bss->ssid.wpa_psk);
 			return 1;
 		}
@@ -4141,8 +4145,7 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		if (hexstr2bin(pos, bss->multi_ap_backhaul_ssid.wpa_psk->psk,
 			       PMK_LEN) ||
 		    pos[PMK_LEN * 2] != '\0') {
-			wpa_printf(MSG_ERROR, "Line %d: Invalid PSK '%s'.",
-				   line, pos);
+			wpa_printf(MSG_ERROR, "Line %d: Invalid PSK", line);
 			hostapd_config_clear_wpa_psk(
 				&bss->multi_ap_backhaul_ssid.wpa_psk);
 			return 1;
@@ -4250,6 +4253,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->wnm_sleep_mode_no_keys = atoi(pos);
 	} else if (os_strcmp(buf, "bss_transition") == 0) {
 		bss->bss_transition = atoi(pos);
+	} else if (os_strcmp(buf, "ssid_list_activated") == 0) {
+		bss->ssid_list_activated = atoi(pos);
 #endif /* CONFIG_WNM_AP */
 #ifdef CONFIG_INTERWORKING
 	} else if (os_strcmp(buf, "interworking") == 0) {
@@ -4627,6 +4632,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->eapol_key_reserved_random = atoi(pos);
 	} else if (os_strcmp(buf, "test_assoc_comeback_type") == 0) {
 		bss->test_assoc_comeback_type = atoi(pos);
+	} else if (os_strcmp(buf, "sa_query_timeout_deauth_class2") == 0) {
+		bss->sa_query_timeout_deauth_class2 = atoi(pos);
 	} else if (os_strcmp(buf, "presp_elements") == 0) {
 		if (parse_wpabuf_hex(line, buf, &bss->presp_elements, pos))
 			return 1;
@@ -5160,6 +5167,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->force_kdk_derivation = atoi(pos);
 	} else if (os_strcmp(buf, "pasn_corrupt_mic") == 0) {
 		bss->pasn_corrupt_mic = atoi(pos);
+	} else if (os_strcmp(buf, "pasn_ecdh_uncompressed") == 0) {
+		bss->pasn_ecdh_uncompressed = atoi(pos);
 	} else if (os_strcmp(buf, "pasn_test_groups") == 0) {
 		int *groups = NULL;
 
@@ -5193,12 +5202,10 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->urnm_mfpr_x20 = !!atoi(pos);
 #endif /* CONFIG_PASN */
 	} else if (os_strcmp(buf, "ext_capa_mask") == 0) {
-		if (get_hex_config(bss->ext_capa_mask, EXT_CAPA_MAX_LEN,
-				   line, "ext_capa_mask", pos))
+		if (parse_wpabuf_hex(line, buf, &bss->ext_capa_mask, pos))
 			return 1;
 	} else if (os_strcmp(buf, "ext_capa") == 0) {
-		if (get_hex_config(bss->ext_capa, EXT_CAPA_MAX_LEN,
-				   line, "ext_capa", pos))
+		if (parse_wpabuf_hex(line, buf, &bss->ext_capa, pos))
 			return 1;
 	} else if (os_strcmp(buf, "rnr") == 0) {
 		bss->rnr = atoi(pos);

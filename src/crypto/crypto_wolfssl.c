@@ -34,6 +34,9 @@
 #include <wolfssl/wolfcrypt/sha.h>
 #include <wolfssl/wolfcrypt/sha256.h>
 #include <wolfssl/wolfcrypt/sha512.h>
+#ifdef CONFIG_PQC
+#include <wolfssl/wolfcrypt/wc_mlkem.h>
+#endif /* CONFIG_PQC */
 
 #ifdef CONFIG_FIPS
 #ifndef HAVE_FIPS
@@ -529,6 +532,50 @@ int pbkdf2_sha1(const char *passphrase, const u8 *ssid, size_t ssid_len,
 	}
 	return 0;
 }
+
+
+#ifdef CONFIG_SHA256
+int pbkdf2_sha256(const char *passphrase, const u8 *ssid, size_t ssid_len,
+		  int iterations, u8 *buf, size_t buflen)
+{
+	int ret;
+
+	PRIVATE_KEY_UNLOCK();
+	ret = wc_PBKDF2(buf, (const byte *) passphrase, os_strlen(passphrase),
+			ssid, ssid_len, iterations, buflen, WC_SHA256);
+	PRIVATE_KEY_LOCK();
+	if (ret != 0) {
+		if (ret == HMAC_MIN_KEYLEN_E) {
+			LOG_WOLF_ERROR_VA("wolfSSL: Password is too short. Make sure your password is at least %d characters long. This is a requirement for FIPS builds.",
+					  HMAC_FIPS_MIN_KEY);
+		}
+		return -1;
+	}
+	return 0;
+}
+#endif /* CONFIG_SHA256 */
+
+
+#ifdef CONFIG_SHA384
+int pbkdf2_sha384(const char *passphrase, const u8 *ssid, size_t ssid_len,
+		  int iterations, u8 *buf, size_t buflen)
+{
+	int ret;
+
+	PRIVATE_KEY_UNLOCK();
+	ret = wc_PBKDF2(buf, (const byte *) passphrase, os_strlen(passphrase),
+			ssid, ssid_len, iterations, buflen, WC_SHA384);
+	PRIVATE_KEY_LOCK();
+	if (ret != 0) {
+		if (ret == HMAC_MIN_KEYLEN_E) {
+			LOG_WOLF_ERROR_VA("wolfSSL: Password is too short. Make sure your password is at least %d characters long. This is a requirement for FIPS builds.",
+					  HMAC_FIPS_MIN_KEY);
+		}
+		return -1;
+	}
+	return 0;
+}
+#endif /* CONFIG_SHA384 */
 
 
 #ifdef CONFIG_DES
@@ -1171,10 +1218,13 @@ int crypto_get_random(void *buf, size_t len)
 #endif /* CONFIG_FIPS */
 
 
-#if defined(EAP_PWD) || defined(EAP_SERVER_PWD)
+#if defined(EAP_PWD) || defined(EAP_SERVER_PWD) || defined(CONFIG_PQC)
 struct crypto_hash {
+	bool use_hmac;
 	Hmac hmac;
 	int size;
+	wc_HashAlg hash;
+	enum wc_HashType hash_type;
 };
 
 
@@ -1184,6 +1234,7 @@ struct crypto_hash * crypto_hash_init(enum crypto_hash_alg alg, const u8 *key,
 	struct crypto_hash *ret = NULL;
 	struct crypto_hash *hash;
 	int type;
+	enum wc_HashType hash_type = WC_HASH_TYPE_NONE;
 
 	hash = os_zalloc(sizeof(*hash));
 	if (!hash)
@@ -1204,20 +1255,49 @@ struct crypto_hash * crypto_hash_init(enum crypto_hash_alg alg, const u8 *key,
 #endif /* NO_SHA */
 #ifdef CONFIG_SHA256
 #ifndef NO_SHA256
+	case CRYPTO_HASH_ALG_SHA256:
+		hash_type = WC_HASH_TYPE_SHA256;
+		hash->size = 32;
+		break;
 	case CRYPTO_HASH_ALG_HMAC_SHA256:
 		type = WC_SHA256;
 		hash->size = 32;
 		break;
 #endif /* NO_SHA256 */
 #endif /* CONFIG_SHA256 */
+#ifdef CONFIG_SHA384
+#ifndef NO_SHA384
+	case CRYPTO_HASH_ALG_SHA384:
+		hash_type = WC_HASH_TYPE_SHA384;
+		hash->size = 48;
+		break;
+#endif /* NO_SHA384 */
+#endif /* CONFIG_SHA384 */
+#ifdef CONFIG_SHA512
+#ifndef NO_SHA512
+	case CRYPTO_HASH_ALG_SHA512:
+		hash_type = WC_HASH_TYPE_SHA512;
+		hash->size = 64;
+		break;
+#endif /* NO_SHA512 */
+#endif /* CONFIG_SHA512 */
 	default:
 		goto done;
 	}
 
+	if (hash_type != WC_HASH_TYPE_NONE) {
+		if (wc_HashInit(&hash->hash, hash_type))
+			goto done;
+		hash->hash_type = hash_type;
+		goto init_done;
+	}
+
+	hash->use_hmac = true;
 	if (wc_HmacInit(&hash->hmac, NULL, INVALID_DEVID) != 0 ||
 	    wc_HmacSetKey(&hash->hmac, type, key, key_len) != 0)
 		goto done;
 
+init_done:
 	ret = hash;
 	hash = NULL;
 done:
@@ -1230,7 +1310,10 @@ void crypto_hash_update(struct crypto_hash *ctx, const u8 *data, size_t len)
 {
 	if (!ctx)
 		return;
-	wc_HmacUpdate(&ctx->hmac, data, len);
+	if (ctx->use_hmac)
+		wc_HmacUpdate(&ctx->hmac, data, len);
+	else
+		wc_HashUpdate(&ctx->hash, ctx->hash_type, data, len);
 }
 
 
@@ -1244,7 +1327,11 @@ int crypto_hash_finish(struct crypto_hash *ctx, u8 *mac, size_t *len)
 	if (!mac || !len)
 		goto done;
 
-	if (wc_HmacFinal(&ctx->hmac, mac) != 0) {
+	if (ctx->use_hmac && wc_HmacFinal(&ctx->hmac, mac) != 0) {
+		ret = -1;
+		goto done;
+	} else if (!ctx->use_hmac && wc_HashFinal(&ctx->hash, ctx->hash_type,
+					     mac) != 0) {
 		ret = -1;
 		goto done;
 	}
@@ -2241,8 +2328,8 @@ struct wpabuf * crypto_ecdh_set_peerkey(struct crypto_ecdh *ecdh, int inc_y,
 	ecc_point *point = NULL;
 	size_t need_key_len = inc_y ? 2 * key_len : key_len;
 
-	if (len < need_key_len) {
-		LOG_WOLF_ERROR("key len too small");
+	if (len != need_key_len) {
+		LOG_WOLF_ERROR("invalid key len");
 		goto fail;
 	}
 	pubkey = wpabuf_alloc(1 + 2 * key_len);
@@ -2359,6 +2446,14 @@ struct crypto_ec_key * crypto_ec_key_parse_priv(const u8 *der, size_t der_len)
 fail:
 	if (ret)
 		crypto_ec_key_deinit(ret);
+	return NULL;
+}
+
+
+struct crypto_ec_key * crypto_ec_key_set_priv(int group,
+					      const u8 *raw, size_t raw_len)
+{
+	wpa_printf(MSG_ERROR, "wolfSSL:%s not yet implemented", __func__);
 	return NULL;
 }
 
@@ -3834,6 +3929,232 @@ fail:
 
 	return ret;
 }
+
+
+#ifdef CONFIG_PQC
+#ifdef WOLFSSL_HAVE_MLKEM
+
+struct crypto_ml_kem {
+	MlKemKey *key;
+	WC_RNG *rng;
+};
+
+
+static int crypto_ml_kem_alg_type(enum crypto_ml_kem_variant variant)
+{
+	switch (variant) {
+	case CRYPTO_ML_KEM_512:
+		return WC_ML_KEM_512;
+	case CRYPTO_ML_KEM_768:
+		return WC_ML_KEM_768;
+	case CRYPTO_ML_KEM_1024:
+		return WC_ML_KEM_1024;
+	default:
+		return -1;
+	}
+}
+
+
+struct crypto_ml_kem * crypto_ml_kem_init(enum crypto_ml_kem_variant variant)
+{
+	struct crypto_ml_kem *ml_kem;
+	int type;
+
+	type = crypto_ml_kem_alg_type(variant);
+	if (type < 0) {
+		wpa_printf(MSG_DEBUG, "wolfSSL: Unsupported ML-KEM variant: %d",
+			   variant);
+		return NULL;
+	}
+
+	ml_kem = os_zalloc(sizeof(*ml_kem));
+	if (!ml_kem)
+		return NULL;
+
+	ml_kem->key = wc_MlKemKey_New(type, NULL, INVALID_DEVID);
+	if (!ml_kem->key) {
+		LOG_WOLF_ERROR_FUNC_NULL(wc_MlKemKey_New);
+		crypto_ml_kem_deinit(ml_kem);
+		return NULL;
+	}
+
+	ml_kem->rng = wc_rng_init();
+	if (!ml_kem->rng) {
+		LOG_WOLF_ERROR_FUNC_NULL(wc_rng_init);
+		crypto_ml_kem_deinit(ml_kem);
+		return NULL;
+	}
+
+	return ml_kem;
+}
+
+
+void crypto_ml_kem_deinit(struct crypto_ml_kem *ml_kem)
+{
+	if (!ml_kem)
+		return;
+
+	wc_MlKemKey_Delete(ml_kem->key, NULL);
+	wc_rng_free(ml_kem->rng);
+	os_free(ml_kem);
+}
+
+
+int crypto_ml_kem_keygen(struct crypto_ml_kem *ml_kem)
+{
+	int err;
+
+	if (!ml_kem)
+		return -1;
+
+	err = wc_MlKemKey_MakeKey(ml_kem->key, ml_kem->rng);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_MakeKey, err);
+		return -1;
+	}
+
+	return 0;
+}
+
+
+struct wpabuf * crypto_ml_kem_get_pubkey(struct crypto_ml_kem *ml_kem)
+{
+	word32 len;
+	int err;
+	struct wpabuf *buf;
+
+	if (!ml_kem || !ml_kem->key)
+		return NULL;
+
+	err = wc_MlKemKey_PublicKeySize(ml_kem->key, &len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_PublicKeySize, err);
+		return NULL;
+	}
+
+	buf = wpabuf_alloc(len);
+	if (!buf)
+		return NULL;
+
+	err = wc_MlKemKey_EncodePublicKey(ml_kem->key, wpabuf_put(buf, len),
+					  len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_EncodePublicKey, err);
+		wpabuf_free(buf);
+		return NULL;
+	}
+
+	return buf;
+}
+
+
+int crypto_ml_kem_encapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *peer_pub, size_t peer_pub_len,
+			      struct wpabuf **ciphertext,
+			      struct wpabuf **secret)
+{
+	int err;
+	word32 ct_len, ss_len;
+	struct wpabuf *ct, *ss;
+
+	if (!ml_kem || !ml_kem->key || !peer_pub || !peer_pub_len ||
+	    !ciphertext || !secret)
+		return -1;
+
+	err = wc_MlKemKey_DecodePublicKey(ml_kem->key, peer_pub, peer_pub_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_DecodePublicKey, err);
+		return -1;
+	}
+
+	err = wc_MlKemKey_CipherTextSize(ml_kem->key, &ct_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_CipherTextSize, err);
+		return -1;
+	}
+
+	err = wc_MlKemKey_SharedSecretSize(ml_kem->key, &ss_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_SharedSecretSize, err);
+		return -1;
+	}
+
+	ct = wpabuf_alloc(ct_len);
+	if (!ct)
+		return -1;
+
+	ss = wpabuf_alloc(ss_len);
+	if (!ss) {
+		wpabuf_free(ct);
+		return -1;
+	}
+
+	err = wc_MlKemKey_Encapsulate(ml_kem->key, wpabuf_put(ct, ct_len),
+				      wpabuf_put(ss, ss_len), ml_kem->rng);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_Encapsulate, err);
+		wpabuf_free(ct);
+		wpabuf_free(ss);
+		return -1;
+	}
+
+	*ciphertext = ct;
+	*secret = ss;
+
+	return 0;
+}
+
+
+int crypto_ml_kem_decapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *ciphertext, size_t ciphertext_len,
+			      struct wpabuf **secret)
+{
+	int err;
+	word32 ct_len, ss_len;
+	struct wpabuf *ss;
+
+	if (!ml_kem || !ml_kem->key || !ciphertext || !secret)
+		return -1;
+
+	err = wc_MlKemKey_CipherTextSize(ml_kem->key, &ct_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_CipherTextSize, err);
+		return -1;
+	}
+
+	if (ciphertext_len != ct_len) {
+		wpa_printf(MSG_INFO,
+			   "wolfSSL: Unexpected ciphertext length (%zu != %u) for ML-KEM decapsulate",
+			   ciphertext_len, ct_len);
+	}
+
+	err = wc_MlKemKey_SharedSecretSize(ml_kem->key, &ss_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_SharedSecretSize, err);
+		return -1;
+	}
+
+	ss = wpabuf_alloc(ss_len);
+	if (!ss)
+		return -1;
+
+	err = wc_MlKemKey_Decapsulate(ml_kem->key, wpabuf_put(ss, ss_len),
+				      ciphertext, ciphertext_len);
+	if (err) {
+		LOG_WOLF_ERROR_FUNC(wc_MlKemKey_Decapsulate, err);
+		wpabuf_free(ss);
+		return -1;
+	}
+
+	*secret = ss;
+
+	return 0;
+}
+
+#else /* WOLFSSL_HAVE_MLKEM */
+#error wolfSSL build does not include ML-KEM
+#endif /* WOLFSSL_HAVE_MLKEM */
+#endif /* CONFIG_PQC */
 
 
 void crypto_unload(void)

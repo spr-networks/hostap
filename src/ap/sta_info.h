@@ -89,6 +89,15 @@ struct eap_over_auth_data {
 	bool add_mic;
 	u8 epp_pmkid_cur[PMKID_LEN];
 	u8 epp_pmkid_next[PMKID_LEN];
+#ifdef CONFIG_PQC
+	const struct ieee80211_pqc_profile *pqc_profile;
+	struct wpabuf *ml_kem_ss;
+	struct wpabuf *ml_kem_ciphertext;
+	struct crypto_hash *transcript;
+	u16 last_stored_auth_transaction;
+	u8 security_profile;
+	bool auth_success;
+#endif /* CONFIG_PQC */
 };
 
 #define EHT_ML_MAX_STA_PROF_LEN 1024
@@ -120,6 +129,8 @@ struct sta_info {
 	u8 qosinfo; /* Valid when WLAN_STA_WMM is set */
 #ifdef CONFIG_ENC_ASSOC
 	bool epp_sta; /* Indicates if the station is an EPP peer */
+	bool epp_eap_done; /* Indicates if an EPP STA has completed EAP
+			    * authentication using Authentication frames */
 #endif /* CONFIG_ENC_ASSOC */
 #ifdef CONFIG_PMKSA_PRIVACY
 	u8 snonce[NONCE_LEN]; /* SNonce to compute next PMKID if
@@ -260,6 +271,9 @@ struct sta_info {
 	/* valid only if session_timeout_set == 1 */
 	struct os_reltime session_timeout;
 
+	/* Status code in the last transmitted Authentication frame */
+	u16 last_tx_auth_status;
+
 	/* Last Authentication/(Re)Association Request/Action frame sequence
 	 * control */
 	u16 last_seq_ctrl;
@@ -328,6 +342,7 @@ struct sta_info {
 	size_t last_tk_len;
 	u8 *sae_postponed_commit;
 	size_t sae_postponed_commit_len;
+	u16 sae_postponed_commit_status;
 #endif /* CONFIG_TESTING_OPTIONS */
 #ifdef CONFIG_AIRTIME_POLICY
 	unsigned int airtime_weight;
@@ -364,6 +379,10 @@ struct sta_info {
 	u8 unsolicited_dialog_token;
 	struct dscp_policy_state dscp_state;
 #endif /* CONFIG_ROBUST_AV */
+
+	/* (Re)Association Response frame with status success whose TX status
+	 * reported no ACK; see ieee802_11_rx_from_unknown() */
+	struct wpabuf *unacked_assoc_resp;
 };
 
 
@@ -475,14 +494,19 @@ static inline void ap_sta_set_mld(struct sta_info *sta, bool mld)
 }
 
 void ap_sta_free_sta_profile(struct mld_info *info);
+void ap_sta_free_ml_kem_data(struct eap_over_auth_data *auth_data);
 
 void hostapd_free_link_stas(struct hostapd_data *hapd);
+void ap_free_partner_sta(struct hostapd_data *hapd,
+			 struct sta_info *sta, void *ctx);
 void set_wpa_sm_for_each_partner_link(struct hostapd_data *hapd,
 				      struct sta_info *psta, void *wpa_sm);
 void clear_wpa_sm_for_each_partner_link(struct hostapd_data *hapd,
 					struct sta_info *psta);
 void clear_wpa_sm_for_all_sta(struct hostapd_data *hapd,
 			      struct wpa_state_machine *wpa_sm);
+
+void ap_sta_remove_link_sta(struct hostapd_data *hapd, struct sta_info *sta);
 
 static inline bool ap_sta_is_epp(const struct sta_info *sta)
 {
@@ -497,10 +521,10 @@ static inline bool ap_sta_support_enc_assoc(struct hostapd_data *hapd,
 					    const u8 *rsnxe, size_t rsnxe_len)
 {
 #ifdef CONFIG_ENC_ASSOC
-		return (hapd->conf->assoc_frame_encryption &&
-			ieee802_11_rsnx_capab_len(rsnxe,
-						  rsnxe_len,
-						  WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION));
+	return hapd->conf->assoc_frame_encryption &&
+		ieee802_11_rsnx_capab_len(
+			rsnxe, rsnxe_len,
+			WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION);
 #else /* CONFIG_ENC_ASSOC */
 	return false;
 #endif /* CONFIG_ENC_ASSOC */

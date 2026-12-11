@@ -277,7 +277,6 @@ struct airtime_sta_weight {
 	u8 addr[ETH_ALEN];
 };
 
-#define EXT_CAPA_MAX_LEN 15
 
 /**
  * struct hostapd_bss_config - Per-BSS configuration
@@ -445,6 +444,7 @@ struct hostapd_bss_config {
 	int check_crl_strict;
 	unsigned int crl_reload_interval;
 	unsigned int tls_session_lifetime;
+	int eap_peap_crypto_binding; /* 0=off, 1=optional, 2=required */
 	unsigned int tls_flags;
 	unsigned int max_auth_rounds;
 	unsigned int max_auth_rounds_short;
@@ -453,6 +453,7 @@ struct hostapd_bss_config {
 	char *dh_file;
 	char *openssl_ciphers;
 	char *openssl_ecdh_curves;
+	char *openssl_sigalgs;
 	u8 *pac_opaque_encr_key;
 	u8 *eap_fast_a_id;
 	size_t eap_fast_a_id_len;
@@ -593,6 +594,7 @@ struct hostapd_bss_config {
 	int wnm_sleep_mode;
 	int wnm_sleep_mode_no_keys;
 	int bss_transition;
+	bool ssid_list_activated;
 
 	/* IEEE 802.11u - Interworking */
 	int interworking;
@@ -733,6 +735,7 @@ struct hostapd_bss_config {
 	bool eapol_m3_no_encrypt;
 	bool eapol_key_reserved_random;
 	int test_assoc_comeback_type;
+	int sa_query_timeout_deauth_class2;
 	struct wpabuf *presp_elements;
 	int association_response_status_code;
 
@@ -976,6 +979,9 @@ struct hostapd_bss_config {
 	/* If set, corrupt the MIC in the 2nd Authentication frame of PASN */
 	int pasn_corrupt_mic;
 
+	/* If set, use uncompressed format for ECDH public key in PASN */
+	int pasn_ecdh_uncompressed;
+
 	/*
 	 * If set, override Supported Groups element in the 2nd Authentication
 	 * frame of PASN for group negotiation testing.
@@ -997,8 +1003,8 @@ struct hostapd_bss_config {
 
 	unsigned int unsol_bcast_probe_resp_interval;
 
-	u8 ext_capa_mask[EXT_CAPA_MAX_LEN];
-	u8 ext_capa[EXT_CAPA_MAX_LEN];
+	struct wpabuf *ext_capa_mask;
+	struct wpabuf *ext_capa;
 
 	u8 rnr;
 	char *config_id;
@@ -1509,5 +1515,6 @@ void hostapd_config_free_afc_cert_ids(struct hostapd_config *conf);
 int hostapd_config_sp_key_mgmt(const struct hostapd_bss_config *conf);
 int hostapd_config_all_key_mgmt(const struct hostapd_bss_config *conf);
 bool hostapd_config_sae_ext_key(const struct hostapd_bss_config *conf);
+bool hostapd_pqc_enabled(const struct hostapd_bss_config *conf);
 
 #endif /* HOSTAPD_CONFIG_H */

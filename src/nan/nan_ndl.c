@@ -51,8 +51,7 @@ static const char * nan_ndl_state_str(enum nan_ndl_state state)
 }
 
 
-static void nan_ndl_set_state(struct nan_data *nan, struct nan_ndl *ndl,
-			      enum nan_ndl_state state)
+static void nan_ndl_set_state(struct nan_ndl *ndl, enum nan_ndl_state state)
 {
 	wpa_printf(MSG_DEBUG, "NAN: NDL: State %s (%u) --> %s (%u)",
 		   nan_ndl_state_str(ndl->state), ndl->state,
@@ -62,8 +61,7 @@ static void nan_ndl_set_state(struct nan_data *nan, struct nan_ndl *ndl,
 }
 
 
-static void nan_ndl_time_bitmap_print(struct nan_data *nan,
-				      struct nan_time_bitmap *tbm,
+static void nan_ndl_time_bitmap_print(struct nan_time_bitmap *tbm,
 				      const char *type)
 {
 	if (!tbm->len)
@@ -79,8 +77,7 @@ static void nan_ndl_time_bitmap_print(struct nan_data *nan,
 }
 
 
-static void nan_ndl_chan_sched_print(struct nan_data *nan, size_t idx,
-				     struct nan_chan_schedule *cs)
+static void nan_ndl_chan_sched_print(size_t idx, struct nan_chan_schedule *cs)
 {
 	wpa_printf(MSG_DEBUG, "NAN: sched: index=%zu, map_id=%u",
 		   idx, cs->map_id);
@@ -90,13 +87,12 @@ static void nan_ndl_chan_sched_print(struct nan_data *nan, size_t idx,
 		   cs->chan.freq, cs->chan.center_freq1, cs->chan.center_freq2,
 		   cs->chan.bandwidth);
 
-	nan_ndl_time_bitmap_print(nan, &cs->committed, "committed");
-	nan_ndl_time_bitmap_print(nan, &cs->conditional, "conditional");
+	nan_ndl_time_bitmap_print(&cs->committed, "committed");
+	nan_ndl_time_bitmap_print(&cs->conditional, "conditional");
 }
 
 
-static void nan_ndl_sched_print(struct nan_data *nan,
-				struct nan_schedule *sched)
+static void nan_ndl_sched_print(struct nan_schedule *sched)
 {
 	size_t i;
 
@@ -106,7 +102,7 @@ static void nan_ndl_sched_print(struct nan_data *nan,
 		   sched->n_chans, sched->sequence_id);
 
 	for (i = 0; i < sched->n_chans; i++)
-		nan_ndl_chan_sched_print(nan, i, &sched->chans[i]);
+		nan_ndl_chan_sched_print(i, &sched->chans[i]);
 }
 
 
@@ -133,6 +129,10 @@ static void nan_ndl_clear(struct nan_data *nan, struct nan_peer *peer)
 	ndl->max_idle_period = 0;
 
 	os_memset(ndl->ndc_id, 0, sizeof(ndl->ndc_id));
+	os_memset(&ndl->local_ndc, 0, sizeof(ndl->local_ndc));
+	ndl->local_ndc_map_id = 0;
+	os_memset(&ndl->local_immut, 0, sizeof(ndl->local_immut));
+	ndl->local_immut_map_id = 0;
 
 	ndl->peer_qos.max_latency = NAN_QOS_MAX_LATENCY_NO_PREF;
 	ndl->local_qos.max_latency = NAN_QOS_MAX_LATENCY_NO_PREF;
@@ -164,7 +164,7 @@ void nan_ndl_reset(struct nan_data *nan, struct nan_peer *peer)
 }
 
 
-static struct nan_ndl * nan_ndl_alloc(struct nan_data *nan)
+static struct nan_ndl * nan_ndl_alloc(void)
 {
 	struct nan_ndl *ndl;
 
@@ -185,43 +185,159 @@ static struct nan_ndl * nan_ndl_alloc(struct nan_data *nan)
 	ndl->peer_qos.min_slots = NAN_QOS_MIN_SLOTS_NO_PREF;
 	ndl->peer_qos.max_latency = NAN_QOS_MAX_LATENCY_NO_PREF;
 
-	nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_NONE);
+	nan_ndl_set_state(ndl, NAN_NDL_STATE_NONE);
 
 	return ndl;
 }
 
 
-bool nan_ndl_validate_peer_avail(struct nan_data *nan, struct nan_peer *peer)
+/*
+ * Compare the channels of two committed or conditional availability entries.
+ * The entries can use different bandwidths, so compare their control channels.
+ */
+static bool nan_ndl_avail_same_channel(const struct nan_avail_entry *a,
+				       const struct nan_avail_entry *b)
 {
-	struct nan_ndl *ndl = peer->ndl;
-	bool ret;
+	const struct nan_chan_entry *ca, *cb;
+	struct nan_sched_chan chan_a, chan_b;
 
-	/* First, validate if immutable is covered by the availability map */
-	ret = nan_sched_covered_by_avail_entries(nan, &peer->info.avail_entries,
-						 ndl->immut_sched,
-						 ndl->immut_sched_len);
-	if (!ret) {
-		wpa_printf(MSG_DEBUG,
-			   "NAN: Peer avail: Immutable is not covered by avail");
-		peer->ndl->reason = NAN_REASON_IMMUTABLE_UNACCEPTABLE;
-		return ret;
+	if (a->band_chan_type != NAN_TYPE_CHANNEL ||
+	    b->band_chan_type != NAN_TYPE_CHANNEL ||
+	    a->n_band_chan != 1 || b->n_band_chan != 1)
+		return false;
+
+	ca = &a->band_chan[0].u.chan;
+	cb = &b->band_chan[0].u.chan;
+	if (!nan_chan_entry_to_sched_chan(ca, &chan_a) &&
+	    !nan_chan_entry_to_sched_chan(cb, &chan_b))
+		return chan_a.freq == chan_b.freq;
+
+	return ca->op_class == cb->op_class &&
+		ca->chan_bitmap == cb->chan_bitmap &&
+		ca->pri_chan_bitmap == cb->pri_chan_bitmap &&
+		ca->aux_chan_bitmap == cb->aux_chan_bitmap;
+}
+
+
+/* Whether committed or conditional slots of a map are on two channels */
+static bool nan_ndl_peer_avail_overlaps(const struct nan_peer *peer)
+{
+	const struct nan_avail_entry *a, *b;
+	bool overlaps = false;
+
+	dl_list_for_each(a, &peer->info.avail_entries, struct nan_avail_entry,
+			 list) {
+		struct bitfield *a_bf;
+
+		if (!(a->type & (NAN_AVAIL_ENTRY_CTRL_TYPE_COMMITTED |
+				 NAN_AVAIL_ENTRY_CTRL_TYPE_COND)))
+			continue;
+
+		a_bf = nan_tbm_to_bf(&a->tbm);
+		if (!a_bf)
+			continue;
+
+		dl_list_for_each(b, &peer->info.avail_entries,
+				 struct nan_avail_entry, list) {
+			struct bitfield *b_bf;
+
+			if (b == a || b->map_id != a->map_id ||
+			    !(b->type & (NAN_AVAIL_ENTRY_CTRL_TYPE_COMMITTED |
+					 NAN_AVAIL_ENTRY_CTRL_TYPE_COND)) ||
+			    nan_ndl_avail_same_channel(a, b))
+				continue;
+
+			b_bf = nan_tbm_to_bf(&b->tbm);
+			overlaps = b_bf && bitfield_intersects(a_bf, b_bf) == 1;
+			bitfield_free(b_bf);
+			if (overlaps)
+				break;
+		}
+
+		bitfield_free(a_bf);
+		if (overlaps) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Peer avail: Slots on two channels in map_id=%u",
+				   a->map_id);
+			break;
+		}
 	}
 
-	/* Now validate NDC schedule is covered by the availability map */
-	ret = nan_sched_covered_by_avail_entries(nan, &peer->info.avail_entries,
-						 ndl->ndc_sched,
-						 ndl->ndc_sched_len);
-	if (!ret) {
+	return overlaps;
+}
+
+
+/*
+ * Check that each entry of an NDC or an Immutable Schedule is in the committed
+ * or conditional slots of its map. Returns NAN_REASON_RESERVED if it is, or the
+ * reason to reject the proposal.
+ */
+static enum nan_reason nan_ndl_sched_in_avail(const struct nan_peer *peer,
+					      const u8 *sched, size_t len)
+{
+	while (len) {
+		const struct nan_sched_entry *entry =
+			(const struct nan_sched_entry *) sched;
+		size_t entry_len;
+
+		if (len < sizeof(*entry) ||
+		    entry->len > NAN_TIME_BITMAP_MAX_LEN ||
+		    len < sizeof(*entry) + entry->len)
+			return NAN_REASON_INVALID_PARAMETERS;
+
+		entry_len = sizeof(*entry) + entry->len;
+		if (!nan_sched_covered_by_avail_entries(
+			    &peer->info.avail_entries, sched, entry_len))
+			return NAN_REASON_INVALID_AVAILABILITY;
+
+		sched += entry_len;
+		len -= entry_len;
+	}
+
+	return NAN_REASON_RESERVED;
+}
+
+
+/*
+ * A proposal with "invalid NAN availability with overlapping time slots with
+ * different channels, NDC outside NAN availability, or Immutable outside NAN
+ * availability" is rejected with INVALID_AVAILABILITY (Wi-Fi Aware R5,
+ * 6.2.3.3).
+ */
+bool nan_ndl_validate_peer_avail(const struct nan_peer *peer)
+{
+	struct nan_ndl *ndl = peer->ndl;
+	enum nan_reason reason;
+
+	if (nan_ndl_peer_avail_overlaps(peer)) {
+		reason = NAN_REASON_INVALID_AVAILABILITY;
+		goto fail;
+	}
+
+	reason = nan_ndl_sched_in_avail(peer, ndl->immut_sched,
+					ndl->immut_sched_len);
+	if (reason != NAN_REASON_RESERVED) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Peer avail: Immutable is not covered by avail");
+		goto fail;
+	}
+
+	reason = nan_ndl_sched_in_avail(peer, ndl->ndc_sched,
+					ndl->ndc_sched_len);
+	if (reason != NAN_REASON_RESERVED) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Peer avail: NDC is not covered by avail");
-		peer->ndl->reason = NAN_REASON_NDL_UNACCEPTABLE;
-		return ret;
+		goto fail;
 	}
 
 	wpa_printf(MSG_DEBUG,
 		   "NAN: NDL: Peer NDC and immutable are covered by avail");
 
-	return ret;
+	return true;
+
+fail:
+	ndl->reason = reason;
+	return false;
 }
 
 
@@ -247,14 +363,12 @@ enum nan_ndl_ver {
  * availability of the local device and the peer device, comparing channel
  * configuration and bitmap.
  *
- * @nan: NAN module context from nan_init()
  * @avail_entries: Peer availability entries
  * @sched: A byte array with 0 or more &struct nan_sched_entry entries
  * @sched_len: Length of the &sched array
  * @common_bf: Bitfield representing the intersection of local and peer
  *     availability
- * @op_class: Local operating class
- * @cbm: Local channel bitmap
+ * @chan: Channel to match against, or %NULL to match any channel
  *
  * Returns one of enum nan_ndl_ver. In case of on an error
  * NAN_NDL_VER_SCHED_NONE is returned.
@@ -270,11 +384,10 @@ enum nan_ndl_ver {
  * NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL, meaning no constraints.
  */
 static enum nan_ndl_ver
-nan_ndl_match_sched_vs_common(struct nan_data *nan,
-			      struct dl_list *avail_entries,
+nan_ndl_match_sched_vs_common(const struct dl_list *avail_entries,
 			      const u8 *sched, size_t sched_len,
 			      const struct bitfield *common_bf,
-			      u8 op_class, u16 cbm)
+			      const struct nan_sched_chan *chan)
 {
 	struct dl_list sched_entries;
 	struct bitfield *sched_bf;
@@ -288,13 +401,13 @@ nan_ndl_match_sched_vs_common(struct nan_data *nan,
 		return NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL;
 
 	/* Convert the schedule entries to availability entries  */
-	ret = nan_sched_entries_to_avail_entries(nan, &sched_entries,
+	ret = nan_sched_entries_to_avail_entries(&sched_entries,
 						 sched, sched_len);
 	if (ret)
 		return NAN_NDL_VER_SCHED_NONE;
 
 	/* Convert the schedule availability entries to map ID and bitfield */
-	sched_bf = nan_sched_to_bf(nan, &sched_entries, &map_id, &reason);
+	sched_bf = nan_sched_to_bf(&sched_entries, &map_id, &reason);
 	nan_flush_avail_entries(&sched_entries);
 
 	/*
@@ -304,7 +417,7 @@ nan_ndl_match_sched_vs_common(struct nan_data *nan,
 	 * covered by the peer availability entries for the given channel.
 	 */
 	ret = nan_sched_bf_covered_by_avail_entries_and_chan(
-		nan, avail_entries, sched_bf, map_id, op_class, cbm);
+		avail_entries, sched_bf, map_id, chan);
 	if (ret) {
 		int ret2;
 
@@ -332,7 +445,7 @@ nan_ndl_match_sched_vs_common(struct nan_data *nan,
 }
 
 
-bool nan_ndl_meets_qos(struct nan_data *nan, const struct nan_peer *peer,
+bool nan_ndl_meets_qos(const struct nan_peer *peer,
 		       const struct bitfield *common_bf)
 {
 	size_t size, max_latency, i;
@@ -378,8 +491,132 @@ bool nan_ndl_meets_qos(struct nan_data *nan, const struct nan_peer *peer,
 }
 
 
+/*
+ * The NDC attribute carries a time bitmap only. Since the bitmaps of different
+ * channels of an availability attribute may not intersect, the channels used
+ * by the NDC can be reconstructed from the peer availability. Only a single
+ * channel NDC is supported.
+ */
+static bool nan_ndl_ndc_single_chan(const struct nan_peer *peer)
+{
+	enum nan_reason reason = NAN_REASON_RESERVED;
+	const struct nan_ndl *ndl = peer->ndl;
+	const struct nan_chan_entry *ndc_chan = NULL;
+	struct nan_avail_entry *avail;
+	struct dl_list sched_entries;
+	struct bitfield *ndc_bf;
+	bool single_chan = true;
+	u8 ndc_map_id;
+
+	if (!ndl->ndc_sched || !ndl->ndc_sched_len)
+		return true;
+
+	if (nan_sched_entries_to_avail_entries(&sched_entries,
+					       ndl->ndc_sched,
+					       ndl->ndc_sched_len))
+		return false;
+
+	ndc_bf = nan_sched_to_bf(&sched_entries, &ndc_map_id, &reason);
+	nan_flush_avail_entries(&sched_entries);
+	if (!ndc_bf) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Failed to convert the NDC schedule: reason=%u",
+			   reason);
+		return false;
+	}
+
+	dl_list_for_each(avail, &peer->info.avail_entries,
+			 struct nan_avail_entry, list) {
+		const struct nan_chan_entry *chan;
+		struct bitfield *avail_bf;
+
+		if (avail->map_id != ndc_map_id ||
+		    avail->band_chan_type != NAN_TYPE_CHANNEL ||
+		    avail->n_band_chan < 1)
+			continue;
+
+		if (avail->type != NAN_AVAIL_ENTRY_CTRL_TYPE_COMMITTED &&
+		    avail->type != NAN_AVAIL_ENTRY_CTRL_TYPE_COND)
+			continue;
+
+		avail_bf = nan_tbm_to_bf(&avail->tbm);
+		if (!avail_bf) {
+			wpa_printf(MSG_INFO,
+				   "NAN: NDL: Failed to convert a peer availability time bitmap");
+			bitfield_free(ndc_bf);
+			return false;
+		}
+
+		/*
+		 * A committed and a conditional entry may advertise the same
+		 * channel for complementing slots, so the intersecting entries
+		 * cannot simply be counted. Compare the channel of each one to
+		 * the channel of the first intersecting entry instead.
+		 */
+		chan = &avail->band_chan[0].u.chan;
+
+		if (bitfield_intersects(ndc_bf, avail_bf)) {
+			if (!ndc_chan)
+				ndc_chan = chan;
+			else if (chan->op_class != ndc_chan->op_class ||
+				 chan->chan_bitmap != ndc_chan->chan_bitmap ||
+				 chan->pri_chan_bitmap !=
+				 ndc_chan->pri_chan_bitmap)
+				single_chan = false;
+		}
+
+		bitfield_free(avail_bf);
+
+		if (!single_chan)
+			break;
+	}
+
+	bitfield_free(ndc_bf);
+
+	if (!single_chan)
+		wpa_printf(MSG_INFO,
+			   "NAN: NDL: NDC spans multiple channels - not supported");
+
+	return single_chan;
+}
+
+
+/* Match each entry of the Immutable Schedule, which can be in any map */
+static enum nan_ndl_ver
+nan_ndl_match_immut_vs_common(const struct nan_peer *peer,
+			      const struct bitfield *common_bf)
+{
+	const u8 *sched = peer->ndl->immut_sched;
+	size_t len = peer->ndl->immut_sched_len;
+	enum nan_ndl_ver verdict = NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL;
+
+	while (len) {
+		const struct nan_sched_entry *entry =
+			(const struct nan_sched_entry *) sched;
+		size_t entry_len;
+
+		if (len < sizeof(*entry) ||
+		    len < sizeof(*entry) + entry->len)
+			return NAN_NDL_VER_SCHED_NONE;
+
+		entry_len = sizeof(*entry) + entry->len;
+		verdict = nan_ndl_match_sched_vs_common(
+			&peer->info.avail_entries, sched, entry_len,
+			common_bf, NULL);
+		if (verdict != NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL &&
+		    verdict != NAN_NDL_VER_SCHED_SUBSET_OF_LOCAL)
+			break;
+
+		sched += entry_len;
+		len -= entry_len;
+	}
+
+	return verdict;
+}
+
+
 static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
-						    struct nan_peer *peer,
+						    const struct nan_peer *peer,
 						    bool can_counter,
 						    enum nan_reason *reason)
 {
@@ -391,7 +628,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 
 	*reason = NAN_REASON_RESERVED;
 
-	ndc_bf = nan_tbm_to_bf(nan, &sched->ndc);
+	ndc_bf = nan_tbm_to_bf(&sched->ndc);
 	if (!ndc_bf) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDL: Failed to build NDC bitfield from schedule");
@@ -433,7 +670,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 		u8 map_id, op_class;
 
 		/* Convert the schedule for the current channel to bitfield */
-		ret = nan_convert_chan_sched_to_bf(nan, &sched->chans[i],
+		ret = nan_convert_chan_sched_to_bf(&sched->chans[i],
 						   &own_chan_bf, &map_id,
 						   &op_class, &cbm, &pri_cbm);
 		if (ret) {
@@ -457,7 +694,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 
 		/* Get the peer availability for the current channel */
 		peer_chan_bf = nan_avail_entries_to_bf(
-			nan, &peer->info.avail_entries,
+			&peer->info.avail_entries,
 			op_class, cbm, pri_cbm);
 		if (!peer_chan_bf) {
 			bitfield_free(own_chan_bf);
@@ -513,7 +750,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 		own_chan_bf = NULL;
 	}
 
-	if (!common_bf) {
+	if (bitfield_is_empty(common_bf)) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDL: No common availability between local and peer");
 
@@ -543,11 +780,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 	 * In case the peer included an immutable schedule, the immutable
 	 * schedule must be covered by the common schedule. If not, reject.
 	 */
-	verdict = nan_ndl_match_sched_vs_common(nan,
-						&peer->info.avail_entries,
-						peer->ndl->immut_sched,
-						peer->ndl->immut_sched_len,
-						common_bf, 0, 0);
+	verdict = nan_ndl_match_immut_vs_common(peer, common_bf);
 	if (verdict != NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL &&
 	    verdict != NAN_NDL_VER_SCHED_SUBSET_OF_LOCAL) {
 		wpa_printf(MSG_DEBUG,
@@ -559,16 +792,26 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 	}
 
 	/*
+	 * Only a single channel NDC is supported. Counter a proposal with
+	 * multiple channels, so that the NDC can be moved to a single channel.
+	 */
+	if (!nan_ndl_ndc_single_chan(peer)) {
+		*reason = NAN_REASON_NDL_UNACCEPTABLE;
+		ret = NAN_NDL_STATUS_CONTINUED;
+		goto out;
+	}
+
+	/*
 	 * In case the peer included an NDC, check if it is identical to
 	 * the locally generated one.
 	 *
 	 * Note: The list of peer availability entries needs to be iterated
 	 * again, as the NDC map ID must also be matched.
 	 */
-	verdict = nan_ndl_match_sched_vs_common(nan, &peer->info.avail_entries,
+	verdict = nan_ndl_match_sched_vs_common(&peer->info.avail_entries,
 						peer->ndl->ndc_sched,
 						peer->ndl->ndc_sched_len,
-						ndc_bf, 0, 0);
+						ndc_bf, NULL);
 	if (verdict != NAN_NDL_VER_SCHED_IDENTICAL_OF_LOCAL) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Response NDC does not match req NDC");
@@ -578,7 +821,7 @@ static enum nan_ndl_status nan_ndl_determine_status(struct nan_data *nan,
 		goto out;
 	}
 
-	if (nan_ndl_meets_qos(nan, peer, common_bf)) {
+	if (nan_ndl_meets_qos(peer, common_bf)) {
 		wpa_printf(MSG_DEBUG, "NAN: NDL QoS requirements met. Accept");
 		ret = NAN_NDL_STATUS_ACCEPTED;
 	} else {
@@ -636,7 +879,7 @@ int nan_ndl_setup(struct nan_data *nan, struct nan_peer *peer,
 			return -1;
 		}
 
-		peer->ndl = nan_ndl_alloc(nan);
+		peer->ndl = nan_ndl_alloc();
 		if (!peer->ndl)
 			return -1;
 
@@ -653,6 +896,14 @@ int nan_ndl_setup(struct nan_data *nan, struct nan_peer *peer,
 			   ndl->state);
 
 		if (ndl->state == NAN_NDL_STATE_DONE) {
+			/* No NDL attribute is sent over an established NDL */
+			if (params->type == NAN_NDP_ACTION_REQ &&
+			    params->sched.immutable.len) {
+				wpa_printf(MSG_INFO,
+					   "NAN: NDL: Already established - cannot propose an Immutable Schedule");
+				return -1;
+			}
+
 			wpa_printf(MSG_DEBUG,
 				   "NAN: NDL: Already established");
 			return 0;
@@ -682,7 +933,7 @@ int nan_ndl_setup(struct nan_data *nan, struct nan_peer *peer,
 
 	wpabuf_free(nan->sched.elems);
 	os_memcpy(&nan->sched, &params->sched, sizeof(nan->sched));
-	nan_ndl_sched_print(nan, &nan->sched);
+	nan_ndl_sched_print(&nan->sched);
 
 	/* Copy elems buffer */
 	if (params->sched.elems) {
@@ -695,16 +946,29 @@ int nan_ndl_setup(struct nan_data *nan, struct nan_peer *peer,
 		}
 	}
 
-	nan_ndl_sched_print(nan, &nan->sched);
+	nan_ndl_sched_print(&nan->sched);
 
+	/* The NDC ID is selected by the caller, not generated here */
 	if (is_zero_ether_addr(ndl->ndc_id)) {
-		if (os_get_random(ndl->ndc_id, ETH_ALEN) < 0) {
+		if (!is_zero_ether_addr(nan->sched.ndc_id)) {
+			os_memcpy(ndl->ndc_id, nan->sched.ndc_id, ETH_ALEN);
+			wpa_printf(MSG_DEBUG, "NAN: NDL: using NDC ID " MACSTR,
+				   MAC2STR(ndl->ndc_id));
+		} else if (nan->sched.ndc.len) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NDL: Missing NDC ID for the NDC");
 			reason = NAN_REASON_UNSPECIFIED_REASON;
 			goto out_fail;
 		}
-		wpa_printf(MSG_DEBUG,
-			   "NAN: NDL: generated NDC ID " MACSTR,
-			   MAC2STR(ndl->ndc_id));
+	}
+
+	os_memcpy(&ndl->local_ndc, &nan->sched.ndc, sizeof(ndl->local_ndc));
+	ndl->local_ndc_map_id = nan->sched.ndc_map_id;
+
+	if (params->type == NAN_NDP_ACTION_REQ) {
+		os_memcpy(&ndl->local_immut, &nan->sched.immutable,
+			  sizeof(ndl->local_immut));
+		ndl->local_immut_map_id = nan->sched.immutable_map_id;
 	}
 
 	ndl->local_qos.min_slots = params->qos.min_slots;
@@ -712,7 +976,7 @@ int nan_ndl_setup(struct nan_data *nan, struct nan_peer *peer,
 
 	if (ndl->state == NAN_NDL_STATE_NONE) {
 		ndl->dialog_token = dialog_token;
-		nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_START);
+		nan_ndl_set_state(ndl, NAN_NDL_STATE_START);
 		ndl->status = NAN_NDL_STATUS_CONTINUED;
 	} else {
 		ndl->status = nan_ndl_determine_status(nan, peer,
@@ -779,8 +1043,7 @@ void nan_ndl_setup_failure(struct nan_data *nan, struct nan_peer *peer,
 }
 
 
-static int nan_ndl_parse_ndc_attr(struct nan_data *nan,
-				  const struct ieee80211_ndc *ndc_attr,
+static int nan_ndl_parse_ndc_attr(const struct ieee80211_ndc *ndc_attr,
 				  u16 ndc_attr_len, u8 *ndc_id,
 				  const u8 **ndc_schedule,
 				  u16 *ndc_schedule_len)
@@ -811,8 +1074,7 @@ static int nan_ndl_parse_ndc_attr(struct nan_data *nan,
 }
 
 
-static int nan_ndl_parse_qos_attr(struct nan_data *nan,
-				  const struct ieee80211_nan_qos *qos_attr,
+static int nan_ndl_parse_qos_attr(const struct ieee80211_nan_qos *qos_attr,
 				  u16 qos_attr_len,
 				  u8 *min_slots, u16 *max_latency)
 {
@@ -846,7 +1108,7 @@ static int nan_ndl_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 		return -1;
 	}
 
-	peer->ndl = nan_ndl_alloc(nan);
+	peer->ndl = nan_ndl_alloc();
 	if (!peer->ndl)
 		return -1;
 
@@ -891,13 +1153,13 @@ static int nan_ndl_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 		ndl->immut_sched_len = params->immut_sched_len;
 	}
 
-	ret = nan_ndl_validate_peer_avail(nan, peer);
+	ret = nan_ndl_validate_peer_avail(peer);
 	if (!ret) {
 		ndl->status = NAN_NDL_STATUS_REJECTED;
 		ndl->send_naf_on_error = 1;
 	}
 
-	nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_REQ_RECV);
+	nan_ndl_set_state(ndl, NAN_NDL_STATE_REQ_RECV);
 
 	wpa_printf(MSG_DEBUG, "NAN: NDL: Handle request done");
 	return 0;
@@ -905,6 +1167,117 @@ static int nan_ndl_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 fail:
 	nan_ndl_reset(nan, peer);
 	return -1;
+}
+
+
+/*
+ * The NDC attribute only carries a time bitmap, so the channel it refers to is
+ * the one the availability entries advertise for its slots. Find the local
+ * channel hosting the NDC that was proposed to the peer.
+ */
+static const struct nan_sched_chan *
+nan_ndl_local_ndc_chan(struct nan_data *nan, const struct nan_ndl *ndl)
+{
+	const struct nan_schedule *sched = &nan->sched;
+	const struct nan_sched_chan *chan = NULL;
+	struct bitfield *ndc_bf;
+	u8 i;
+
+	ndc_bf = nan_tbm_to_bf(&ndl->local_ndc);
+	if (!ndc_bf)
+		return NULL;
+
+	for (i = 0; !chan && i < sched->n_chans; i++) {
+		struct bitfield *chan_bf;
+		u16 cbm, pri_cbm;
+		u8 map_id, op_class;
+
+		if (sched->chans[i].map_id != ndl->local_ndc_map_id)
+			continue;
+
+		if (nan_convert_chan_sched_to_bf(&sched->chans[i],
+						 &chan_bf, &map_id, &op_class,
+						 &cbm, &pri_cbm))
+			continue;
+
+		/* The NDC cannot be split across channels */
+		if (bitfield_is_subset(chan_bf, ndc_bf) == 1)
+			chan = &sched->chans[i].chan;
+
+		bitfield_free(chan_bf);
+	}
+
+	bitfield_free(ndc_bf);
+
+	return chan;
+}
+
+
+/*
+ * Table 16 in the Wi-Fi Aware Specification v4.0 only lets the responder pick
+ * the NDC when the request carried none, and Table 18 requires the NDC in a
+ * Confirm to be the one proposed in the Response. Both cases compare against
+ * the NDC that was last transmitted to the peer.
+ */
+static bool nan_ndl_ndc_matches_proposed(struct nan_data *nan,
+					 const struct nan_peer *peer,
+					 const u8 *ndc_sched,
+					 size_t ndc_sched_len)
+{
+	const struct nan_ndl *ndl = peer->ndl;
+	struct bitfield *peer_bf, *local_bf = NULL;
+	const struct nan_sched_chan *chan;
+	struct dl_list sched_entries;
+	enum nan_reason reason;
+	bool match = false;
+	u8 peer_map_id;
+
+	/*
+	 * The NDC attribute is optional in a Request, so an initiator that
+	 * proposed nothing leaves the selection to the peer.
+	 */
+	if (!ndl->local_ndc.len)
+		return true;
+
+	if (!ndc_sched || !ndc_sched_len) {
+		wpa_printf(MSG_DEBUG, "NAN: NDL: No NDC schedule in the frame");
+		return false;
+	}
+
+	if (nan_sched_entries_to_avail_entries(&sched_entries, ndc_sched,
+					       ndc_sched_len)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Failed to parse the NDC schedule");
+		return false;
+	}
+
+	peer_bf = nan_sched_to_bf(&sched_entries, &peer_map_id, &reason);
+	nan_flush_avail_entries(&sched_entries);
+	if (!peer_bf) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Failed to convert the NDC schedule");
+		return false;
+	}
+
+	local_bf = nan_tbm_to_bf(&ndl->local_ndc);
+	if (!local_bf)
+		goto out;
+
+	if (bitfield_is_subset(local_bf, peer_bf) != 1 ||
+	    bitfield_is_subset(peer_bf, local_bf) != 1)
+		goto out;
+
+	chan = nan_ndl_local_ndc_chan(nan, ndl);
+	if (!chan)
+		goto out;
+
+	match = nan_sched_bf_covered_by_avail_entries_and_chan(
+		&peer->info.avail_entries, peer_bf, peer_map_id, chan);
+out:
+	bitfield_free(local_bf);
+	bitfield_free(peer_bf);
+
+	return match;
 }
 
 
@@ -941,7 +1314,7 @@ static int nan_ndl_attr_handle_resp(struct nan_data *nan, struct nan_peer *peer,
 
 	ndl->send_naf_on_error = 0;
 	ndl->status = params->status;
-	nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_RES_RECV);
+	nan_ndl_set_state(ndl, NAN_NDL_STATE_RES_RECV);
 
 	if (ndl->dialog_token != params->dialog_token) {
 		wpa_printf(MSG_DEBUG,
@@ -967,16 +1340,33 @@ static int nan_ndl_attr_handle_resp(struct nan_data *nan, struct nan_peer *peer,
 	}
 
 	if (os_memcmp(ndl->ndc_id, params->ndc_id, sizeof(ndl->ndc_id)) != 0) {
+		if (params->status == NAN_NDL_STATUS_ACCEPTED &&
+		    ndl->local_ndc.len) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NDL: Resp: NDC ID differs from the proposed one");
+			return -1;
+		}
+
 		wpa_printf(MSG_DEBUG, "NAN: NDL: Resp: ndc_id changed");
 		os_memcpy(ndl->ndc_id, params->ndc_id, sizeof(ndl->ndc_id));
+	}
+
+	if (params->status == NAN_NDL_STATUS_ACCEPTED &&
+	    !nan_ndl_ndc_matches_proposed(nan, peer, params->ndc_sched,
+					  params->ndc_sched_len)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Resp: NDC differs from the proposed one");
+		return -1;
 	}
 
 	ndl->max_idle_period = params->max_idle_period;
 	ndl->peer_qos.min_slots = params->min_slots;
 	ndl->peer_qos.max_latency = params->max_latency;
 
-	/* TODO: validate that in case an ACCEPTED NDL and an NDC, the NDC
-	 * schedule is covered by the local device committed availability.
+	/*
+	 * TODO: When the request carried no NDC the responder selects it, and
+	 * the selection is still not validated against the local committed
+	 * availability.
 	 */
 	if (params->ndc_sched && params->ndc_sched_len) {
 		os_free(ndl->ndc_sched);
@@ -1014,7 +1404,7 @@ static int nan_ndl_attr_handle_resp(struct nan_data *nan, struct nan_peer *peer,
 		ndl->immut_sched_len = params->immut_sched_len;
 	}
 
-	ret = nan_ndl_validate_peer_avail(nan, peer);
+	ret = nan_ndl_validate_peer_avail(peer);
 	if (!ret)
 		goto fail;
 
@@ -1022,7 +1412,7 @@ static int nan_ndl_attr_handle_resp(struct nan_data *nan, struct nan_peer *peer,
 
 	ndl->status = params->status;
 	if (params->status == NAN_NDL_STATUS_ACCEPTED)
-		nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_DONE);
+		nan_ndl_set_state(ndl, NAN_NDL_STATE_DONE);
 
 	return 0;
 
@@ -1066,7 +1456,7 @@ static int nan_ndl_attr_handle_conf(struct nan_data *nan, struct nan_peer *peer,
 
 	ndl->send_naf_on_error = 0;
 	ndl->status = params->status;
-	nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_CON_RECV);
+	nan_ndl_set_state(ndl, NAN_NDL_STATE_CON_RECV);
 
 	if (params->status != NAN_NDL_STATUS_ACCEPTED) {
 		wpa_printf(MSG_DEBUG,
@@ -1084,19 +1474,23 @@ static int nan_ndl_attr_handle_conf(struct nan_data *nan, struct nan_peer *peer,
 		return -1;
 	}
 
-	if (!is_zero_ether_addr(params->ndc_id) &&
-	    os_memcmp(ndl->ndc_id, params->ndc_id, sizeof(ndl->ndc_id)) != 0) {
-		wpa_printf(MSG_DEBUG, "NAN: NDL: Confirm: ndc_id changed");
-		os_memcpy(ndl->ndc_id, params->ndc_id, sizeof(ndl->ndc_id));
+	if (os_memcmp(ndl->ndc_id, params->ndc_id, sizeof(ndl->ndc_id)) != 0) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Confirm: NDC ID differs from the proposed one");
+		return -1;
+	}
+
+	if (!nan_ndl_ndc_matches_proposed(nan, peer, params->ndc_sched,
+					  params->ndc_sched_len)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDL: Confirm: NDC differs from the proposed one");
+		return -1;
 	}
 
 	ndl->max_idle_period = params->max_idle_period;
 	ndl->peer_qos.min_slots = params->min_slots;
 	ndl->peer_qos.max_latency = params->max_latency;
 
-	/* TODO: validate that the NDC schedule is covered by the local device
-	 * committed availability.
-	 */
 	if (params->ndc_sched && params->ndc_sched_len) {
 		os_free(ndl->ndc_sched);
 		ndl->ndc_sched_len = 0;
@@ -1130,11 +1524,11 @@ static int nan_ndl_attr_handle_conf(struct nan_data *nan, struct nan_peer *peer,
 		ndl->immut_sched_len = params->immut_sched_len;
 	}
 
-	ret = nan_ndl_validate_peer_avail(nan, peer);
+	ret = nan_ndl_validate_peer_avail(peer);
 	if (!ret)
 		goto fail;
 
-	nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_DONE);
+	nan_ndl_set_state(ndl, NAN_NDL_STATE_DONE);
 	return 0;
 
 fail:
@@ -1184,7 +1578,7 @@ int nan_ndl_handle_ndl_attr(struct nan_data *nan, struct nan_peer *peer,
 	    peer->ndl->status == NAN_NDL_STATUS_ACCEPTED) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDL is accepted - fast forward to state done");
-		nan_ndl_set_state(nan, peer->ndl, NAN_NDL_STATE_DONE);
+		nan_ndl_set_state(peer->ndl, NAN_NDL_STATE_DONE);
 	}
 
 	if (peer->ndl && peer->ndl->state == NAN_NDL_STATE_DONE) {
@@ -1266,7 +1660,7 @@ int nan_ndl_handle_ndl_attr(struct nan_data *nan, struct nan_peer *peer,
 		dl_list_for_each(n, &msg->attrs.ndc, struct nan_attrs_entry,
 				 list) {
 			ret = nan_ndl_parse_ndc_attr(
-				nan, (const struct ieee80211_ndc *) n->ptr,
+				(const struct ieee80211_ndc *) n->ptr,
 				n->len, params.ndc_id,
 				&params.ndc_sched, &params.ndc_sched_len);
 			if (!ret)
@@ -1293,7 +1687,6 @@ int nan_ndl_handle_ndl_attr(struct nan_data *nan, struct nan_peer *peer,
 			return -1;
 		}
 		ret = nan_ndl_parse_qos_attr(
-			nan,
 			(const struct ieee80211_nan_qos *) msg->attrs.ndl_qos,
 			msg->attrs.ndl_qos_len, &params.min_slots,
 			&params.max_latency);
@@ -1394,6 +1787,24 @@ int nan_ndl_add_avail_attrs(struct nan_data *nan, const struct nan_peer *peer,
 }
 
 
+/* Write a Schedule Entry (Wi-Fi Aware R5, Table 125) */
+static void nan_put_sched_entry(struct wpabuf *buf, u8 map_id,
+				const struct nan_time_bitmap *tbm)
+{
+	u16 ctrl;
+
+	wpabuf_put_u8(buf, map_id);
+
+	ctrl = tbm->duration << NAN_TIME_BM_CTRL_BIT_DURATION_POS;
+	ctrl |= tbm->period << NAN_TIME_BM_CTRL_PERIOD_POS;
+	ctrl |= tbm->offset << NAN_TIME_BM_CTRL_START_OFFSET_POS;
+	wpabuf_put_le16(buf, ctrl);
+
+	wpabuf_put_u8(buf, tbm->len);
+	wpabuf_put_data(buf, tbm->bitmap, tbm->len);
+}
+
+
 /**
  * nan_ndl_add_ndl_attr - Add NDL attribute to frame
  * @nan: NAN module context from nan_init()
@@ -1436,6 +1847,8 @@ int nan_ndl_add_ndl_attr(struct nan_data *nan, const struct nan_peer *peer,
 		type = NAN_NDL_TYPE_REQUEST;
 		if (sched->ndc.len)
 			ndl_ctrl |= NAN_NDL_CTRL_NDC_ATTR_PRESENT;
+		if (ndl->local_immut.len)
+			ndl_ctrl |= NAN_NDL_CTRL_IMMUT_SCHED_PRESENT;
 		break;
 	case NAN_NDL_STATE_REQ_RECV:
 		type = NAN_NDL_TYPE_RESPONSE;
@@ -1471,9 +1884,36 @@ int nan_ndl_add_ndl_attr(struct nan_data *nan, const struct nan_peer *peer,
 	if (nan->cfg->max_ndl_idle_period)
 		wpabuf_put_le16(buf, nan->cfg->max_ndl_idle_period);
 
+	if (ndl_ctrl & NAN_NDL_CTRL_IMMUT_SCHED_PRESENT)
+		nan_put_sched_entry(buf, ndl->local_immut_map_id,
+				    &ndl->local_immut);
+
 	WPA_PUT_LE16(len_ptr, (u8 *) wpabuf_put(buf, 0) - len_ptr - 2);
 
 	return 0;
+}
+
+
+/**
+ * nan_write_ndc_attr - Write an NDC attribute to a frame
+ * @buf: Frame buffer to which the attribute would be added
+ * @ndc_id: The NDC ID
+ * @map_id: The NDC map ID
+ * @ndc: The NDC time bitmap
+ * @selected: Whether to set the Selected NDC flag
+ */
+void nan_write_ndc_attr(struct wpabuf *buf, const u8 *ndc_id,
+			u8 map_id, const struct nan_time_bitmap *ndc,
+			bool selected)
+{
+	wpabuf_put_u8(buf, NAN_ATTR_NDC);
+	wpabuf_put_le16(buf, sizeof(struct ieee80211_ndc) +
+			sizeof(struct nan_sched_entry) + ndc->len);
+
+	wpabuf_put_data(buf, ndc_id, ETH_ALEN);
+	wpabuf_put_u8(buf, selected ? NAN_NDC_CTRL_SELECTED : 0);
+
+	nan_put_sched_entry(buf, map_id, ndc);
 }
 
 
@@ -1489,8 +1929,6 @@ int nan_ndl_add_ndc_attr(struct nan_data *nan, const struct nan_peer *peer,
 {
 	struct nan_ndl *ndl;
 	struct nan_schedule *sched = &nan->sched;
-	u8 ndc_ctrl = NAN_NDC_CTRL_SELECTED;
-	u16 sched_entry_ctrl = 0;
 
 	if (!peer || !peer->ndl)
 		return -1;
@@ -1522,29 +1960,13 @@ int nan_ndl_add_ndc_attr(struct nan_data *nan, const struct nan_peer *peer,
 		return 0;
 	}
 
-	wpabuf_put_u8(buf, NAN_ATTR_NDC);
-	wpabuf_put_le16(buf, sizeof(struct ieee80211_ndc) +
-			sizeof(struct nan_sched_entry) +
-			sched->ndc.len);
+	if (is_zero_ether_addr(ndl->ndc_id)) {
+		wpa_printf(MSG_DEBUG, "NAN: NDL: No NDC ID for the NDC");
+		return -1;
+	}
 
-	wpabuf_put_data(buf, ndl->ndc_id, sizeof(ndl->ndc_id));
-	wpabuf_put_u8(buf, ndc_ctrl);
-
-	/* Add the schedule entry */
-	wpabuf_put_u8(buf, sched->ndc_map_id);
-
-	sched_entry_ctrl |= sched->ndc.duration <<
-		NAN_TIME_BM_CTRL_BIT_DURATION_POS;
-	sched_entry_ctrl |= sched->ndc.period <<
-		NAN_TIME_BM_CTRL_PERIOD_POS;
-	sched_entry_ctrl |= sched->ndc.offset <<
-		NAN_TIME_BM_CTRL_START_OFFSET_POS;
-
-	wpabuf_put_le16(buf, sched_entry_ctrl);
-
-	/* Add the time bitmap */
-	wpabuf_put_u8(buf, sched->ndc.len);
-	wpabuf_put_data(buf, sched->ndc.bitmap, sched->ndc.len);
+	nan_write_ndc_attr(buf, ndl->ndc_id, sched->ndc_map_id, &sched->ndc,
+			   true);
 
 	return 0;
 }
@@ -1552,13 +1974,11 @@ int nan_ndl_add_ndc_attr(struct nan_data *nan, const struct nan_peer *peer,
 
 /**
  * nan_ndl_add_qos_attr - Add QOS attribute to frame
- * @nan: NAN module context from nan_init()
  * @peer: NAN peer for NDL establishment
  * @buf: Frame buffer to which the attribute would be added
  * Returns: 0 on success, negative on failure.
  */
-int nan_ndl_add_qos_attr(struct nan_data *nan,
-			 const struct nan_peer *peer,
+int nan_ndl_add_qos_attr(const struct nan_peer *peer,
 			 struct wpabuf *buf)
 {
 	struct nan_ndl *ndl;
@@ -1601,7 +2021,6 @@ int nan_ndl_add_qos_attr(struct nan_data *nan,
 
 /**
  * nan_ndl_naf_sent - Indicate a NAF has been sent
- * @nan: NAN module context from nan_init()
  * @peer: The peer with whom the NDL is being setup
  * @subtype: The NAN OUI subtype
  *
@@ -1612,8 +2031,7 @@ int nan_ndl_add_qos_attr(struct nan_data *nan,
  * is applied and the NDL is active. If the negotiation is done and failed, the
  * NDL state is reset.
  */
-int nan_ndl_naf_sent(struct nan_data *nan, struct nan_peer *peer,
-		     enum nan_subtype subtype)
+int nan_ndl_naf_sent(struct nan_peer *peer, enum nan_subtype subtype)
 {
 	struct nan_ndl *ndl;
 
@@ -1645,13 +2063,13 @@ int nan_ndl_naf_sent(struct nan_data *nan, struct nan_peer *peer,
 				   "NAN: NDL: Tx sent: invalid continue status");
 			return -1;
 		}
-		nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_REQ_SENT);
+		nan_ndl_set_state(ndl, NAN_NDL_STATE_REQ_SENT);
 		return 0;
 	case NAN_NDL_STATE_REQ_RECV:
 		if (subtype != NAN_SUBTYPE_DATA_PATH_RESPONSE)
 			return 0;
 		if (ndl->status == NAN_NDL_STATUS_CONTINUED) {
-			nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_RES_SENT);
+			nan_ndl_set_state(ndl, NAN_NDL_STATE_RES_SENT);
 			return 0;
 		}
 		break;
@@ -1677,7 +2095,7 @@ int nan_ndl_naf_sent(struct nan_data *nan, struct nan_peer *peer,
 
 	if (ndl->status == NAN_NDL_STATUS_ACCEPTED) {
 		wpa_printf(MSG_DEBUG, "NAN: NDL: Schedule setup success");
-		nan_ndl_set_state(nan, ndl, NAN_NDL_STATE_DONE);
+		nan_ndl_set_state(ndl, NAN_NDL_STATE_DONE);
 		return 0;
 	}
 

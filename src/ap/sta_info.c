@@ -72,7 +72,7 @@ struct sta_info * ap_get_sta(struct hostapd_data *hapd, const u8 *sta)
 	struct sta_info *s;
 
 	s = hapd->sta_hash[STA_HASH(sta)];
-	while (s != NULL && os_memcmp(s->addr, sta, 6) != 0)
+	while (s && !ether_addr_equal(s->addr, sta))
 		s = s->hnext;
 	return s;
 }
@@ -582,7 +582,13 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
 	crypto_ecdh_deinit(sta->eap_auth_data.ecdh);
 	wpabuf_clear_free(sta->eap_auth_data.dhss);
 	os_free(sta->eap_auth_data.rsnxe);
+#ifdef CONFIG_PQC
+	ap_sta_free_ml_kem_data(&sta->eap_auth_data);
+	crypto_hash_finish(sta->eap_auth_data.transcript, NULL, 0);
+#endif /* CONFIG_PQC */
 #endif /* CONFIG_IEEE8021X_AUTH */
+
+	wpabuf_free(sta->unacked_assoc_resp);
 
 	os_free(sta);
 }
@@ -609,6 +615,7 @@ void hostapd_free_stas(struct hostapd_data *hapd)
 
 
 #ifdef CONFIG_IEEE80211BE
+
 void hostapd_free_link_stas(struct hostapd_data *hapd)
 {
 	struct sta_info *sta, *prev;
@@ -626,7 +633,40 @@ void hostapd_free_link_stas(struct hostapd_data *hapd)
 		ap_free_sta(hapd, prev);
 	}
 }
+
+
+void ap_free_partner_sta(struct hostapd_data *hapd,
+			 struct sta_info *sta, void *ctx)
+{
+	ap_free_sta(hapd, sta);
+}
+
 #endif /* CONFIG_IEEE80211BE */
+
+
+static void ap_free_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta)
+{
+#ifdef CONFIG_IEEE80211BE
+	if (ap_sta_is_mld(hapd, sta)) {
+		struct hostapd_data *assoc_hapd;
+		struct sta_info *assoc_sta;
+
+		assoc_sta = hostapd_handle_partner_links(hapd, sta, &assoc_hapd,
+							 ap_free_partner_sta,
+							 NULL);
+		if (!assoc_sta) {
+			wpa_printf(MSG_DEBUG,
+				   "Assoc link not found for STA " MACSTR,
+				   MAC2STR(sta->addr));
+			return;
+		}
+		ap_free_sta(assoc_hapd, assoc_sta);
+		return;
+	}
+#endif /* CONFIG_IEEE80211BE */
+
+	ap_free_sta(hapd, sta);
+}
 
 
 /**
@@ -652,7 +692,7 @@ void ap_handle_timer(void *eloop_ctx, void *timeout_ctx)
 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE80211,
 			       HOSTAPD_LEVEL_INFO, "deauthenticated due to "
 			       "local deauth request");
-		ap_free_sta(hapd, sta);
+		ap_free_assoc_sta(hapd, sta);
 		return;
 	}
 
@@ -820,7 +860,7 @@ skip_poll:
 		mlme_deauthenticate_indication(
 			hapd, sta,
 			WLAN_REASON_PREV_AUTH_NOT_VALID);
-		ap_free_sta(hapd, sta);
+		ap_free_assoc_sta(hapd, sta);
 		break;
 	}
 }
@@ -1123,6 +1163,8 @@ static void ap_sta_handle_disassociate(struct hostapd_data *hapd,
 		sta->flags &= ~(WLAN_STA_ASSOC | WLAN_STA_ASSOC_REQ_OK);
 		sta->timeout_next = STA_DEAUTH;
 	}
+	wpabuf_free(sta->unacked_assoc_resp);
+	sta->unacked_assoc_resp = NULL;
 
 	ap_sta_disconnect_common(hapd, sta, AP_MAX_INACTIVITY_AFTER_DISASSOC,
 				 true);
@@ -1161,6 +1203,8 @@ static void ap_sta_handle_deauthenticate(struct hostapd_data *hapd,
 		   hapd->conf->iface, MAC2STR(sta->addr));
 
 	sta->flags &= ~(WLAN_STA_AUTH | WLAN_STA_ASSOC | WLAN_STA_ASSOC_REQ_OK);
+	wpabuf_free(sta->unacked_assoc_resp);
+	sta->unacked_assoc_resp = NULL;
 
 	sta->timeout_next = STA_REMOVE;
 	ap_sta_disconnect_common(hapd, sta, AP_MAX_INACTIVITY_AFTER_DEAUTH,
@@ -2095,8 +2139,8 @@ int ap_sta_pending_delayed_1x_auth_fail_disconnect(struct hostapd_data *hapd,
 
 
 #ifdef CONFIG_IEEE80211BE
-static void ap_sta_remove_link_sta(struct hostapd_data *hapd,
-				   struct sta_info *sta)
+void ap_sta_remove_link_sta(struct hostapd_data *hapd,
+			    struct sta_info *sta)
 {
 	struct hostapd_data *tmp_hapd;
 
@@ -2189,3 +2233,14 @@ void ap_sta_free_sta_profile(struct mld_info *info)
 	}
 }
 #endif /* CONFIG_IEEE80211BE */
+
+
+void ap_sta_free_ml_kem_data(struct eap_over_auth_data *auth_data)
+{
+#ifdef CONFIG_PQC
+	wpabuf_clear_free(auth_data->ml_kem_ss);
+	auth_data->ml_kem_ss = NULL;
+	wpabuf_clear_free(auth_data->ml_kem_ciphertext);
+	auth_data->ml_kem_ciphertext = NULL;
+#endif /* CONFIG_PQC */
+}

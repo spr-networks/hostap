@@ -85,12 +85,10 @@ void nan_bootstrap_reset(struct nan_data *nan, struct nan_peer *peer)
 
 /**
  * nan_bootstrap_build_npba - Build NAN Pairing Bootstrap attribute
- * @nan: NAN module context from nan_init()
  * @peer: Peer for which to build the attribute
  * Returns: The constructed NPBA or %NULL on failure
  */
-static struct wpabuf * nan_bootstrap_build_npba(struct nan_data *nan,
-						struct nan_peer *peer)
+static struct wpabuf * nan_bootstrap_build_npba(struct nan_peer *peer)
 {
 	struct wpabuf *buf;
 	u16 pbm = peer->bootstrap.requested_pbm;
@@ -109,7 +107,8 @@ static struct wpabuf * nan_bootstrap_build_npba(struct nan_data *nan,
 
 	if (peer->bootstrap.initiator) {
 		type_and_status = NAN_PBA_TYPE_RESPONSE;
-		if (peer->bootstrap.status)
+		/* With PKBST, the method is carried in PBEA only */
+		if (peer->bootstrap.status || peer->bootstrap.extended_pbm)
 			pbm = 0;
 	} else {
 		type_and_status = NAN_PBA_TYPE_REQUEST;
@@ -144,7 +143,7 @@ static struct wpabuf * nan_bootstrap_build_npba(struct nan_data *nan,
 static struct wpabuf * nan_bootstrap_build_pbea(struct nan_data *nan,
 					       int handle)
 {
-	u16 extended_pbm = 0;
+	u16 extended_pbm = nan->cfg->pairing_cfg.extended_pkbst_method;
 	const u8 *pairing_setup_info = NULL;
 	u16 pairing_setup_info_len = 0;
 
@@ -209,7 +208,7 @@ static void nan_bootstrap_timeout(void *eloop_data, void *user_ctx)
 	wpa_printf(MSG_DEBUG, "NAN: Bootstrap: timeout. status=%u",
 		   peer->bootstrap.status);
 
-	attr = nan_bootstrap_build_npba(nan, peer);
+	attr = nan_bootstrap_build_npba(peer);
 	if (!attr) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Bootstrap: Failed to build attribute");
@@ -289,6 +288,7 @@ static void nan_bootstrap_handle_rx_request(struct nan_data *nan,
 	struct wpabuf *pbea;
 	u16 supported_methods = 0;
 	u16 auth_npba_pbm = 0; /* full service PBM for PASN M2 NPBA */
+	bool pkbst_request;
 
 	wpa_printf(MSG_DEBUG, "NAN: Bootstrap: RX request");
 
@@ -353,6 +353,8 @@ static void nan_bootstrap_handle_rx_request(struct nan_data *nan,
 	peer->bootstrap.initiator = true;
 	peer->bootstrap.dialog_token = dialog_token;
 	peer->bootstrap.requested_pbm = nan_complement_pbm(pbm);
+	pkbst_request = peer->bootstrap.extended_pbm &&
+		peer->bootstrap.pkbst_mode != NAN_PKBST_MODE_NONE;
 	peer->bootstrap.in_progress = true;
 	peer->bootstrap.handle = handle;
 	peer->bootstrap.req_instance_id = req_instance_id;
@@ -360,6 +362,14 @@ static void nan_bootstrap_handle_rx_request(struct nan_data *nan,
 		nan->cfg->get_supported_bootstrap_methods(nan->cfg->cb_ctx,
 							  handle);
 	auth_npba_pbm = supported_methods;
+
+	if (pkbst_request) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Bootstrap: Accepting PKBST request");
+		peer->bootstrap.status = NAN_PBA_STATUS_ACCEPTED;
+		peer->bootstrap.reason_code = 0;
+		goto send_response;
+	}
 
 	if (!(supported_methods & peer->bootstrap.requested_pbm)) {
 		wpa_printf(MSG_DEBUG,
@@ -415,7 +425,7 @@ static void nan_bootstrap_handle_rx_request(struct nan_data *nan,
 	}
 
 send_response:
-	attr = nan_bootstrap_build_npba(nan, peer);
+	attr = nan_bootstrap_build_npba(peer);
 	if (!attr) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Bootstrap: Failed to build bootstrap attribute");
@@ -694,6 +704,57 @@ bool nan_bootstrap_handle_rx(struct nan_data *nan, const u8 *peer_nmi,
 }
 
 
+/* Build and transmit a PKBST bootstrap request using the PBEA. */
+static int nan_bootstrap_request_pkbst(struct nan_data *nan,
+				       struct nan_peer *peer, int handle,
+				       u8 req_instance_id, u16 method)
+{
+	struct wpabuf *buf = NULL, *pbea;
+	int ret;
+
+	if (!(method & nan->cfg->pairing_cfg.extended_pkbst_method) ||
+	    peer->bootstrap.in_progress)
+		return -1;
+
+	nan_bootstrap_reset(nan, peer);
+	peer->bootstrap.pkbst_mode = method == NAN_PBEA_PKBST_MUTUAL ?
+		NAN_PKBST_MODE_MUTUAL : NAN_PKBST_MODE_ONE_WAY;
+	peer->bootstrap.dialog_token = nan_get_next_dialog_token(nan);
+	peer->bootstrap.requested_pbm = 0;
+	peer->bootstrap.in_progress = true;
+	peer->bootstrap.handle = handle;
+	peer->bootstrap.req_instance_id = req_instance_id;
+
+	peer->bootstrap.npba = nan_bootstrap_build_npba(peer);
+	pbea = nan_bootstrap_build_pbea(nan, handle);
+	if (peer->bootstrap.npba)
+		buf = wpabuf_alloc(wpabuf_len(peer->bootstrap.npba) +
+				   (pbea ? wpabuf_len(pbea) : 0));
+	if (!buf) {
+		wpabuf_free(pbea);
+		nan_bootstrap_reset(nan, peer);
+		return -1;
+	}
+	wpabuf_put_buf(buf, peer->bootstrap.npba);
+	if (pbea)
+		wpabuf_put_buf(buf, pbea);
+	wpabuf_free(pbea);
+
+	wpa_printf(MSG_DEBUG, "NAN: Bootstrap: PKBST request, mode=%d",
+		   peer->bootstrap.pkbst_mode);
+	ret = nan->cfg->transmit_followup(nan->cfg->cb_ctx, peer->nmi_addr,
+					  buf, handle, req_instance_id,
+					  peer->freq);
+	wpabuf_free(buf);
+	if (ret) {
+		nan_bootstrap_reset(nan, peer);
+		return -1;
+	}
+
+	return 0;
+}
+
+
 /**
  * nan_bootstrap_request - Initiate NAN bootstrap request to a peer
  * @nan: NAN module context from nan_init()
@@ -750,6 +811,22 @@ int nan_bootstrap_request(struct nan_data *nan, int handle,
 		   peer->bootstrap.supported_methods,
 		   peer->bootstrap.in_progress);
 
+	/*
+	 * With PKBST configured, a method value of 1 or 2 selects one-way or
+	 * mutual PKBST (NAN_PBEA_PKBST_*). The method is then signaled in the
+	 * PBEA and the NPBA method is zero.
+	 */
+	if (nan->cfg->pairing_cfg.extended_pkbst_method &&
+	    (pbm == NAN_PBEA_PKBST_ONE_WAY || pbm == NAN_PBEA_PKBST_MUTUAL)) {
+		if (auth) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Bootstrap: Authorize PKBST request");
+			return 0;
+		}
+		return nan_bootstrap_request_pkbst(nan, peer, handle,
+						   req_instance_id, pbm);
+	}
+
 	if (!(pbm & nan->cfg->supported_bootstrap_methods)) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Bootstrap: Unsupported method=0x%x (local support=0x%x)",
@@ -794,7 +871,7 @@ int nan_bootstrap_request(struct nan_data *nan, int handle,
 	peer->bootstrap.handle = handle;
 	peer->bootstrap.req_instance_id = req_instance_id;
 
-	peer->bootstrap.npba = nan_bootstrap_build_npba(nan, peer);
+	peer->bootstrap.npba = nan_bootstrap_build_npba(peer);
 	if (!peer->bootstrap.npba) {
 		nan_bootstrap_reset(nan, peer);
 		return -1;

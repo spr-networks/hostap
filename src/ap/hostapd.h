@@ -892,7 +892,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 			const u8 *req_ie, size_t req_ielen, const u8 *resp_ie,
 			size_t resp_ielen, const u8 *link_addr, int reassoc);
 void hostapd_notif_disassoc(struct hostapd_data *hapd, const u8 *addr);
-void hostapd_notif_disassoc_mld(struct hostapd_data *assoc_hapd,
+void hostapd_notif_disassoc_mld(struct hostapd_data *hapd,
 				struct sta_info *sta, const u8 *addr);
 void hostapd_event_sta_low_ack(struct hostapd_data *hapd, const u8 *addr);
 void hostapd_event_connect_failed_reason(struct hostapd_data *hapd,
@@ -971,7 +971,16 @@ static inline bool hostapd_mld_is_first_bss(struct hostapd_data *hapd)
 
 #endif /* CONFIG_IEEE80211BE */
 
-u16 hostapd_get_punct_bitmap(struct hostapd_data *hapd);
+/**
+ * hostapd_get_punct_bitmap - Get the puncturing bitmap of a BSS
+ * @hapd: BSS context
+ * @include_override: Whether the eht_oper_puncturing_override testing option
+ *	may be used when no puncturing bitmap is configured. This is allowed
+ *	only when building the advertised elements and channel information;
+ *	driver/channel configuration must pass %false.
+ * Returns: The puncturing bitmap to use
+ */
+u16 hostapd_get_punct_bitmap(struct hostapd_data *hapd, bool include_override);
 
 void hostapd_get_oper_chan_info_of_bss(struct hostapd_data *hapd,
 				       enum oper_chan_width *width,
@@ -1027,5 +1036,13 @@ hostapd_is_uhr_enabled(struct hostapd_data *hapd)
 {
 	return hapd->iconf->ieee80211bn && !hapd->conf->disable_11bn;
 }
+
+struct sta_info *
+hostapd_handle_partner_links(struct hostapd_data *hapd,
+			     struct sta_info *sta,
+			     struct hostapd_data **assoc_hapd,
+			     void (*cb)(struct hostapd_data *hapd,
+					struct sta_info *sta, void *ctx),
+			     void *ctx);
 
 #endif /* HOSTAPD_H */

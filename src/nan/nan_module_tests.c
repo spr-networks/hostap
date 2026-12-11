@@ -772,10 +772,13 @@ static int nan_test_send_naf_cb(void *ctx, const u8 *dst, const u8 *src,
 		IEEE80211_FC(WLAN_FC_TYPE_MGMT, WLAN_FC_STYPE_ACTION);
 
 	os_memcpy(hdr->addr1, dst, ETH_ALEN);
-	if (!src)
+	if (!src) {
 		os_memcpy(hdr->addr2, dev->nmi, ETH_ALEN);
-	else
+	} else {
+		/* NAFs sent on NDIs are always protected with the ND-TK */
 		os_memcpy(hdr->addr2, src, ETH_ALEN);
+		hdr->frame_control |= host_to_le16(WLAN_FC_PROTECTED);
+	}
 	if (cluster_id)
 		os_memcpy(hdr->addr3, cluster_id, ETH_ALEN);
 
@@ -1521,9 +1524,426 @@ int nan_test_crypto(void)
 }
 
 
+static int nan_test_dcea_build(struct nan_config *cfg, const u8 *expected,
+			       size_t expected_len)
+{
+	struct nan_data nan;
+	struct wpabuf *buf;
+	int ret = -1;
+
+	os_memset(&nan, 0, sizeof(nan));
+	nan.cfg = cfg;
+	buf = wpabuf_alloc(16);
+	if (!buf)
+		return -1;
+	nan_add_dev_capa_ext_attr(&nan, buf);
+	if (wpabuf_len(buf) == expected_len &&
+	    os_memcmp(wpabuf_head(buf), expected, expected_len) == 0)
+		ret = 0;
+	else
+		wpa_hexdump_buf(MSG_ERROR, "NAN: Unexpected DCEA", buf);
+	wpabuf_free(buf);
+	return ret;
+}
+
+
+/* Wi-Fi Aware R5 draft v0.0.16, Table 173 */
+static int nan_test_dcea(void)
+{
+	struct nan_config cfg;
+	static const u8 dcea_max_ssi[] = {
+		NAN_ATTR_DCEA, 5, 0, 0x00, 0x63, 0x40, 0x28, 0x02
+	};
+	static const u8 dcea_capa_max_ssi[] = {
+		NAN_ATTR_DCEA, 5, 0, 0x00, 0x63, 0x48, 0x28, 0x02
+	};
+	static const u8 dcea_capa[] = {
+		NAN_ATTR_DCEA, 5, 0, 0x00, 0x63, 0x08, 0x00, 0x00
+	};
+	static const u8 dcea_invalid_gen[] = {
+		NAN_ATTR_DCEA, 2, 0, 0x00, 0x03
+	};
+
+	os_memset(&cfg, 0, sizeof(cfg));
+	cfg.pairing_cfg.pairing_setup = true;
+	cfg.pairing_cfg.npk_caching = true;
+	cfg.wifi_gen = 6;
+	cfg.max_ssi_len = 2209;
+	if (nan_test_dcea_build(&cfg, dcea_max_ssi,
+				sizeof(dcea_max_ssi)) < 0)
+		return -1;
+
+	cfg.dev_capa_ext_info_2 = NAN_DEV_CAPA_EXT_INFO_2_PIK_SUPPORT;
+	if (nan_test_dcea_build(&cfg, dcea_capa_max_ssi,
+				sizeof(dcea_capa_max_ssi)) < 0)
+		return -1;
+
+	cfg.max_ssi_len = 0;
+	if (nan_test_dcea_build(&cfg, dcea_capa,
+				sizeof(dcea_capa)) < 0)
+		return -1;
+
+	cfg.dev_capa_ext_info_2 = 0;
+	cfg.wifi_gen = 3;
+	if (nan_test_dcea_build(&cfg, dcea_invalid_gen,
+				sizeof(dcea_invalid_gen)) < 0)
+		return -1;
+
+	return 0;
+}
+
+
+static int nan_test_get_no_chans(struct nan_channels *chans)
+{
+	chans->n_chans = 0;
+	chans->chans = NULL;
+	return 0;
+}
+
+
+static void nan_test_set_chan(struct nan_chan_schedule *chan, int freq)
+{
+	chan->map_id = 0;
+	chan->chan.freq = freq;
+	chan->chan.center_freq1 = freq;
+	chan->chan.bandwidth = 20;
+}
+
+
+/* 16 TU slots in a period of 512 TUs, bit n of slots is slot n */
+static void nan_test_set_tbm(struct nan_time_bitmap *tbm, u32 slots)
+{
+	tbm->duration = 0;
+	tbm->period = 3;
+	tbm->offset = 0;
+	tbm->len = 4;
+	WPA_PUT_LE32(tbm->bitmap, slots);
+}
+
+
+static int nan_test_add_avail_peer(struct nan_data *nan, const u8 *addr,
+				   struct nan_chan_schedule *chans,
+				   size_t n_chans)
+{
+	struct wpabuf *buf;
+	u32 map_ids = 0;
+	size_t i;
+	int ret;
+
+	buf = wpabuf_alloc(200);
+	if (!buf)
+		return -1;
+
+	for (i = 0; i < n_chans; i++)
+		map_ids |= BIT(chans[i].map_id);
+
+	ret = nan_convert_sched_to_avail_attrs(nan, 1, map_ids, n_chans, chans,
+					       buf, false);
+	if (!ret)
+		ret = nan_add_peer(nan, addr, NULL, 0, wpabuf_head(buf),
+				   wpabuf_len(buf));
+	wpabuf_free(buf);
+	return ret;
+}
+
+
+static bool nan_test_peer_has_chan(const struct nan_peer_schedule *sched,
+				   int freq, bool committed, u32 slots)
+{
+	u8 i;
+
+	if (sched->n_maps != 1)
+		return false;
+
+	for (i = 0; i < sched->maps[0].n_chans; i++) {
+		const struct nan_map_chan *chan = &sched->maps[0].chans[i];
+
+		if (chan->chan.freq == freq && chan->committed == committed)
+			return chan->tbm.len == 4 &&
+				WPA_GET_LE32(chan->tbm.bitmap) == slots;
+	}
+
+	return false;
+}
+
+
+/*
+ * A peer can advertise a channel of a map in several availability entries.
+ * The peer schedule keeps the committed and the conditional entries apart until
+ * the NDL is accepted and combines them then, as the accepted conditional slots
+ * become committed (Wi-Fi Aware R5, 6.2.3.3).
+ */
+static int nan_test_peer_sched_avail(void)
+{
+	static const struct nan_test_dev_conf dconf = {
+		.get_chans_cb = nan_test_get_no_chans,
+	};
+	static const u8 peer1[ETH_ALEN] = {
+		0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x01
+	};
+	static const u8 peer2[ETH_ALEN] = {
+		0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x02
+	};
+	struct nan_cluster_config cconf = {
+		.master_pref = 2,
+		.dual_band = 1,
+	};
+	struct nan_test_global global;
+	struct nan_chan_schedule chans[2];
+	struct nan_peer_schedule sched;
+	struct nan_time_bitmap ndc;
+	struct nan_device *dev;
+	struct nan_peer *peer;
+	struct nan_ndl ndl;
+	int ret = -1;
+
+	nan_test_global_init(&global);
+	dev = nan_test_start_dev(&global, "local", g_pub_nmi, g_pub_ndi, &cconf,
+				 &dconf);
+	if (!dev)
+		goto out;
+
+	/* Committed 2.4 GHz and conditional 5 GHz availability */
+	os_memset(chans, 0, sizeof(chans));
+	nan_test_set_chan(&chans[0], 2437);
+	nan_test_set_tbm(&chans[0].committed, 0x0000000e);
+	nan_test_set_chan(&chans[1], 5180);
+	nan_test_set_tbm(&chans[1].conditional, 0xfffffff0);
+	if (nan_test_add_avail_peer(dev->nan, peer1, chans, 2) ||
+	    nan_peer_get_schedule_info(dev->nan, peer1, &sched) ||
+	    sched.maps[0].n_chans != 2 ||
+	    !nan_test_peer_has_chan(&sched, 2437, true, 0x0000000e) ||
+	    !nan_test_peer_has_chan(&sched, 5180, false, 0xfffffff0)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Peer availability on two channels not kept");
+		goto out;
+	}
+
+	/* Committed and conditional availability on one channel */
+	os_memset(chans, 0, sizeof(chans));
+	nan_test_set_chan(&chans[0], 5180);
+	nan_test_set_tbm(&chans[0].committed, 0x0000000e);
+	nan_test_set_tbm(&chans[0].conditional, 0x000000f0);
+	if (nan_test_add_avail_peer(dev->nan, peer2, chans, 1) ||
+	    nan_peer_get_schedule_info(dev->nan, peer2, &sched) ||
+	    sched.maps[0].n_chans != 2 ||
+	    !nan_test_peer_has_chan(&sched, 5180, true, 0x0000000e) ||
+	    !nan_test_peer_has_chan(&sched, 5180, false, 0x000000f0)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Peer committed and conditional entries not kept apart");
+		goto out;
+	}
+
+	/* An NDC can use the slots of both entries of the channel */
+	nan_test_set_tbm(&ndc, 0x00000018);
+	if (nan_peer_sched_conflicts_with_ndc(&sched, 5180, &ndc)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: NDC in two entries of a peer channel conflicts");
+		goto out;
+	}
+	nan_test_set_tbm(&ndc, 0x00000001);
+	if (!nan_peer_sched_conflicts_with_ndc(&sched, 5180, &ndc)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: NDC outside the peer channel does not conflict");
+		goto out;
+	}
+
+	/* With an accepted NDL, the entries form one committed entry */
+	peer = nan_get_peer(dev->nan, peer2);
+	if (!peer)
+		goto out;
+	os_memset(&ndl, 0, sizeof(ndl));
+	ndl.state = NAN_NDL_STATE_DONE;
+	ndl.status = NAN_NDL_STATUS_ACCEPTED;
+	peer->ndl = &ndl;
+	ret = nan_peer_get_schedule_info(dev->nan, peer2, &sched);
+	peer->ndl = NULL;
+	if (ret || sched.maps[0].n_chans != 1 ||
+	    !nan_test_peer_has_chan(&sched, 5180, true, 0x000000fe)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Accepted peer entries of a channel not combined");
+		ret = -1;
+		goto out;
+	}
+
+	ret = 0;
+out:
+	nan_test_global_deinit(&global);
+	return ret;
+}
+
+
+/* A schedule entry with 16 TU slots in a period of 512 TUs */
+static size_t nan_test_put_sched_entry(u8 *pos, u8 map_id, u32 slots)
+{
+	pos[0] = map_id;
+	WPA_PUT_LE16(pos + 1, 3 << NAN_TIME_BM_CTRL_PERIOD_POS);
+	pos[3] = 4;
+	WPA_PUT_LE32(pos + 4, slots);
+	return 8;
+}
+
+
+/* Validate a peer's availability against an NDC and an Immutable Schedule */
+static bool nan_test_validate_avail(struct nan_peer *peer, u8 *ndc,
+				    size_t ndc_len, u8 *immut,
+				    size_t immut_len, enum nan_reason *reason)
+{
+	struct nan_ndl ndl;
+	bool ret;
+
+	os_memset(&ndl, 0, sizeof(ndl));
+	ndl.ndc_sched = ndc;
+	ndl.ndc_sched_len = ndc_len;
+	ndl.immut_sched = immut;
+	ndl.immut_sched_len = immut_len;
+
+	peer->ndl = &ndl;
+	ret = nan_ndl_validate_peer_avail(peer);
+	peer->ndl = NULL;
+
+	*reason = ndl.reason;
+	return ret;
+}
+
+
+/*
+ * Wi-Fi Aware R5, 6.2.3.3: overlapping slots on different channels of a map,
+ * or an NDC or an Immutable Schedule outside the availability make the
+ * availability of a proposal invalid. Each entry of an Immutable Schedule is
+ * checked against its own map.
+ */
+static int nan_test_ndl_validate_peer_avail(void)
+{
+	static const struct nan_test_dev_conf dconf = {
+		.get_chans_cb = nan_test_get_no_chans,
+	};
+	static const u8 peer1[ETH_ALEN] = {
+		0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x01
+	};
+	static const u8 peer2[ETH_ALEN] = {
+		0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x02
+	};
+	static const u8 peer3[ETH_ALEN] = {
+		0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x03
+	};
+	struct nan_cluster_config cconf = {
+		.master_pref = 2,
+		.dual_band = 1,
+	};
+	struct nan_test_global global;
+	struct nan_chan_schedule chans[2];
+	struct nan_device *dev;
+	struct nan_peer *peer;
+	enum nan_reason reason;
+	u8 sched[16];
+	size_t len;
+	int ret = -1;
+
+	nan_test_global_init(&global);
+	dev = nan_test_start_dev(&global, "local", g_pub_nmi, g_pub_ndi, &cconf,
+				 &dconf);
+	if (!dev)
+		goto out;
+
+	/* Map 0: 2437 MHz in slots 1-3, map 1: 5180 MHz in slots 4-7 */
+	os_memset(chans, 0, sizeof(chans));
+	nan_test_set_chan(&chans[0], 2437);
+	nan_test_set_tbm(&chans[0].committed, 0x0000000e);
+	nan_test_set_chan(&chans[1], 5180);
+	chans[1].map_id = 1;
+	nan_test_set_tbm(&chans[1].committed, 0x000000f0);
+	if (nan_test_add_avail_peer(dev->nan, peer1, chans, 2))
+		goto out;
+	peer = nan_get_peer(dev->nan, peer1);
+	if (!peer)
+		goto out;
+
+	len = nan_test_put_sched_entry(sched, 0, 0x00000002);
+	len += nan_test_put_sched_entry(sched + len, 1, 0x00000010);
+	if (!nan_test_validate_avail(peer, NULL, 0, sched, len, &reason)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Immutable Schedule in two maps not accepted");
+		goto out;
+	}
+
+	len = nan_test_put_sched_entry(sched, 0, 0x00000010);
+	if (nan_test_validate_avail(peer, NULL, 0, sched, len, &reason) ||
+	    reason != NAN_REASON_INVALID_AVAILABILITY) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Immutable Schedule outside its map not rejected");
+		goto out;
+	}
+
+	len = nan_test_put_sched_entry(sched, 1, 0x00000001);
+	if (nan_test_validate_avail(peer, sched, len, NULL, 0, &reason) ||
+	    reason != NAN_REASON_INVALID_AVAILABILITY) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: NDC outside the availability not rejected");
+		goto out;
+	}
+
+	/* The time bitmap is longer than the entry */
+	len = nan_test_put_sched_entry(sched, 0, 0x00000002);
+	if (nan_test_validate_avail(peer, NULL, 0, sched, len - 1, &reason) ||
+	    reason != NAN_REASON_INVALID_PARAMETERS) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Malformed Immutable Schedule not rejected");
+		goto out;
+	}
+
+	/* Slot 3 is on 2437 MHz and on 5180 MHz in map 0 */
+	os_memset(chans, 0, sizeof(chans));
+	nan_test_set_chan(&chans[0], 2437);
+	nan_test_set_tbm(&chans[0].committed, 0x0000000e);
+	nan_test_set_chan(&chans[1], 5180);
+	nan_test_set_tbm(&chans[1].conditional, 0x000000f8);
+	if (nan_test_add_avail_peer(dev->nan, peer2, chans, 2))
+		goto out;
+	peer = nan_get_peer(dev->nan, peer2);
+	if (!peer ||
+	    nan_test_validate_avail(peer, NULL, 0, NULL, 0, &reason) ||
+	    reason != NAN_REASON_INVALID_AVAILABILITY) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Overlapping slots on two channels not rejected");
+		goto out;
+	}
+
+	/* The same slot in a committed and a conditional entry of a channel */
+	os_memset(chans, 0, sizeof(chans));
+	nan_test_set_chan(&chans[0], 5180);
+	nan_test_set_tbm(&chans[0].committed, 0x0000000e);
+	nan_test_set_tbm(&chans[0].conditional, 0x000000f8);
+	if (nan_test_add_avail_peer(dev->nan, peer3, chans, 1))
+		goto out;
+	peer = nan_get_peer(dev->nan, peer3);
+	if (!peer ||
+	    !nan_test_validate_avail(peer, NULL, 0, NULL, 0, &reason)) {
+		wpa_printf(MSG_ERROR,
+			   "NAN: Overlapping slots on one channel rejected");
+		goto out;
+	}
+
+	ret = 0;
+out:
+	nan_test_global_deinit(&global);
+	return ret;
+}
+
+
 int nan_module_tests(void)
 {
 	if (nan_test_crypto())
+		return -1;
+	if (nan_test_dcea())
+		return -1;
+	if (nan_test_peer_sched_avail())
+		return -1;
+	if (nan_test_ndl_validate_peer_avail())
+		return -1;
+	if (nan_pkbst_tests())
+		return -1;
+	if (nan_cm_tests())
 		return -1;
 
 	return nan_test_run();

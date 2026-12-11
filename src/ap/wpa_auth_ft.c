@@ -22,6 +22,7 @@
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/random.h"
+#include "radius/radius_das.h"
 #include "ap_config.h"
 #include "ieee802_11.h"
 #include "wmm.h"
@@ -664,12 +665,12 @@ static int wpa_ft_action_send(struct wpa_authenticator *wpa_auth,
 
 static const u8 * wpa_ft_get_psk(struct wpa_authenticator *wpa_auth,
 				 const u8 *addr, const u8 *p2p_dev_addr,
-				 const u8 *prev_psk)
+				 const u8 *prev_psk, int *vlan_id)
 {
 	if (wpa_auth->cb->get_psk == NULL)
 		return NULL;
 	return wpa_auth->cb->get_psk(wpa_auth->cb_ctx, addr, p2p_dev_addr,
-				     prev_psk, NULL, NULL);
+				     prev_psk, NULL, vlan_id);
 }
 
 
@@ -1337,6 +1338,106 @@ void wpa_ft_pmk_cache_deinit(struct wpa_ft_pmk_cache *cache)
 		wpa_ft_free_pmk_r1(r1);
 
 	os_free(cache);
+}
+
+
+static bool wpa_ft_pmk_r0_match(struct wpa_ft_pmk_r0_sa *r0,
+				const struct radius_das_attrs *attr)
+{
+	if (attr->sta_addr && ether_addr_equal(attr->sta_addr, r0->spa))
+		return true;
+
+	/* TODO: attr->acct_multi_session_id */
+
+	if (attr->cui && r0->radius_cui &&
+	    attr->cui_len == r0->radius_cui_len &&
+	    os_memcmp(attr->cui, r0->radius_cui, attr->cui_len) == 0)
+		return true;
+
+	if (attr->user_name && r0->identity &&
+	    attr->user_name_len == r0->identity_len &&
+	    os_memcmp(attr->user_name, r0->identity, attr->user_name_len) == 0)
+		return true;
+
+	return false;
+}
+
+
+static bool wpa_ft_pmk_r1_match(struct wpa_ft_pmk_r1_sa *r1,
+				const struct radius_das_attrs *attr)
+{
+	bool match = false;
+
+	if (attr->sta_addr) {
+		if (!ether_addr_equal(attr->sta_addr, r1->spa))
+			return false;
+		match = true;
+	}
+
+	/* TODO: attr->acct_multi_session_id */
+
+	if (attr->cui) {
+		if (!(r1->radius_cui &&
+		      attr->cui_len == r1->radius_cui_len &&
+		      os_memcmp(attr->cui, r1->radius_cui, attr->cui_len) == 0))
+			return false;
+		match = true;
+	}
+
+	if (attr->user_name) {
+		if (!(r1->identity &&
+		      attr->user_name_len == r1->identity_len &&
+		      os_memcmp(attr->user_name, r1->identity,
+				attr->user_name_len) == 0))
+		return false;
+		match = true;
+	}
+
+	return match;
+}
+
+
+bool wpa_ft_pmk_cache_radius_das_disconnect(struct wpa_ft_pmk_cache *cache,
+					    const struct radius_das_attrs *attr)
+{
+	struct wpa_ft_pmk_r0_sa *r0, *r0prev;
+	struct wpa_ft_pmk_r1_sa *r1, *r1prev;
+	bool found = false;
+
+	if (!cache || attr->acct_session_id)
+		return false;
+
+	dl_list_for_each_safe(r0, r0prev, &cache->pmk_r0,
+			      struct wpa_ft_pmk_r0_sa, list) {
+		if (wpa_ft_pmk_r0_match(r0, attr)) {
+			wpa_printf(MSG_DEBUG, "FT: Removing PMK-R0 entry for "
+				   MACSTR, MAC2STR(r0->spa));
+			found = true;
+			wpa_ft_free_pmk_r0(r0);
+		}
+	}
+
+	dl_list_for_each_safe(r1, r1prev, &cache->pmk_r1,
+			      struct wpa_ft_pmk_r1_sa, list) {
+		if (wpa_ft_pmk_r1_match(r1, attr)) {
+			wpa_printf(MSG_DEBUG, "FT: Removing PMK-R1 entry for "
+				   MACSTR, MAC2STR(r1->spa));
+			found = true;
+			wpa_ft_free_pmk_r1(r1);
+		}
+	}
+
+	return found;
+}
+
+
+void wpa_ft_pmk_cache_remove(struct wpa_ft_pmk_cache *cache, const u8 *sta_addr)
+{
+	struct radius_das_attrs attr;
+
+	os_memset(&attr, 0, sizeof(attr));
+	attr.sta_addr = sta_addr;
+	wpa_ft_pmk_cache_radius_das_disconnect(cache, &attr);
 }
 
 
@@ -2336,7 +2437,7 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
 		 * Provide unique random IGTK to each STA to prevent use of
 		 * IGTK in the BSS.
 		 */
-		if (random_get_bytes(stub_igtk, igtk_len / 8) < 0) {
+		if (random_get_bytes(stub_igtk, igtk_len) < 0) {
 			os_free(subelem);
 			return NULL;
 		}
@@ -2415,6 +2516,12 @@ static u8 * wpa_ft_process_rdie(struct wpa_state_machine *sm,
 		   id, descr_count);
 	wpa_hexdump(MSG_MSGDUMP, "FT: Resource descriptor IE(s)",
 		    ies, ies_len);
+	if (descr_count == 0 ||
+	    ieee802_11_ie_count(ies, ies_len) < descr_count) {
+		wpa_printf(MSG_DEBUG,
+			   "FT: Ignore invalid resource request with no (or incomplete) Resource Descriptors");
+		return pos;
+	}
 
 	if (end - pos < 2 + (int) sizeof(*rdie)) {
 		wpa_printf(MSG_ERROR, "FT: Not enough room for response RDIE");
@@ -2431,9 +2538,7 @@ static u8 * wpa_ft_process_rdie(struct wpa_state_machine *sm,
 
 	if (ieee802_11_parse_elems((u8 *) ies, ies_len, &parse, 1) ==
 	    ParseFailed) {
-		wpa_printf(MSG_DEBUG, "FT: Failed to parse request IEs");
-		rdie->status_code =
-			host_to_le16(WLAN_STATUS_UNSPECIFIED_FAILURE);
+		wpa_printf(MSG_DEBUG, "FT: Failed to parse request elements - ignore Resource Request");
 		return pos;
 	}
 
@@ -2522,6 +2627,7 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 				 const u8 *req_ies, size_t req_ies_len,
 				 int omit_rsnxe, bool reassoc, int vlan_id)
 {
+	struct wpa_authenticator *wpa_auth;
 	u8 *end, *mdie, *ftie, *rsnie = NULL, *r0kh_id, *subelem = NULL;
 	u8 *fte_mic, *elem_count;
 	size_t mdie_len, ftie_len, rsnie_len = 0, r0kh_id_len, subelem_len = 0;
@@ -2536,9 +2642,11 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 	const u8 *kck;
 	size_t kck_len;
 	size_t key_len;
+	struct wpabuf *extra = NULL;
 
 	if (sm == NULL)
 		return pos;
+	wpa_auth = sm->wpa_auth;
 
 	conf = &sm->wpa_auth->conf;
 
@@ -2769,13 +2877,11 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 
 	ric_start = pos;
 	if (wpa_ft_parse_ies(req_ies, req_ies_len, &parse,
-			     sm->wpa_key_mgmt, false) == 0 && parse.ric) {
+			     sm->wpa_key_mgmt, false) == 0 && parse.ric &&
+	    auth_alg == WLAN_AUTH_FT) {
 		pos = wpa_ft_process_ric(sm, pos, end, parse.ric,
 					 parse.ric_len);
-		if (auth_alg == WLAN_AUTH_FT)
-			*elem_count +=
-				ieee802_11_ie_count(ric_start,
-						    pos - ric_start);
+		*elem_count += ieee802_11_ie_count(ric_start, pos - ric_start);
 	}
 	if (ric_start == pos)
 		ric_start = NULL;
@@ -2803,6 +2909,60 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 	if (auth_alg == WLAN_AUTH_FT && rsnxe_len)
 		*elem_count += 1;
 
+	if (auth_alg == WLAN_AUTH_FT &&
+	    rsn_is_snonce_cookie(sm->SNonce) &&
+	    (wpa_auth->conf.rsn_override_key_mgmt ||
+	     wpa_auth->conf.rsn_override_key_mgmt_2)) {
+		const u8 *rsnoe, *rsno2e, *rsnxoe;
+		size_t rsnoe_len, rsno2e_len, rsnxoe_len;
+
+		rsnoe = get_vendor_ie(wpa_auth->wpa_ie,
+				      wpa_auth->wpa_ie_len,
+				      RSNE_OVERRIDE_IE_VENDOR_TYPE);
+		rsnoe_len = rsnoe ? 2 + rsnoe[1] : 0;
+
+		rsno2e = get_vendor_ie(wpa_auth->wpa_ie,
+				       wpa_auth->wpa_ie_len,
+				       RSNE_OVERRIDE_2_IE_VENDOR_TYPE);
+		rsno2e_len = rsno2e ? 2 + rsno2e[1] : 0;
+
+		rsnxoe = get_vendor_ie(wpa_auth->wpa_ie,
+				       wpa_auth->wpa_ie_len,
+				       RSNXE_OVERRIDE_IE_VENDOR_TYPE);
+		rsnxoe_len = rsnxoe ? 2 + rsnxoe[1] : 0;
+
+		extra = wpabuf_alloc(rsnoe_len + rsno2e_len + rsnxoe_len);
+		if (!extra) {
+			pos = NULL;
+			goto fail;
+		}
+
+		if (rsnoe) {
+			*elem_count += 1;
+			wpabuf_put_data(extra, rsnoe, rsnoe_len);
+		}
+
+		if (rsno2e) {
+			*elem_count += 1;
+			wpabuf_put_data(extra, rsno2e, rsno2e_len);
+		}
+
+		if (rsnxoe) {
+			*elem_count += 1;
+			wpabuf_put_data(extra, rsnxoe, rsnxoe_len);
+		}
+
+		wpa_hexdump_buf(MSG_DEBUG,
+				"FT: RSNO elements in FTE MIC calculation",
+				extra);
+		if ((int) wpabuf_len(extra) > end - pos) {
+			pos = NULL;
+			goto fail;
+		}
+		os_memcpy(pos, wpabuf_head(extra), wpabuf_len(extra));
+		pos += wpabuf_len(extra);
+	}
+
 	if (wpa_key_mgmt_fils(sm->wpa_key_mgmt)) {
 		kck = sm->PTK.kck2;
 		kck_len = sm->PTK.kck2_len;
@@ -2810,6 +2970,10 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 		kck = sm->PTK.kck;
 		kck_len = sm->PTK.kck_len;
 	}
+	if (auth_alg == WLAN_AUTH_FT)
+		wpa_printf(MSG_DEBUG,
+			   "FT: Calculate FTE MIC - element count %d",
+			   *elem_count);
 	if (auth_alg == WLAN_AUTH_FT &&
 	    wpa_ft_mic(sm->wpa_key_mgmt, kck, kck_len,
 		       sm->addr, sm->wpa_auth->addr, 6,
@@ -2817,7 +2981,7 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 		       rsnie, rsnie_len,
 		       ric_start, ric_start ? pos - ric_start : 0,
 		       rsnxe_len ? rsnxe : NULL, rsnxe_len,
-		       NULL,
+		       extra,
 		       fte_mic) < 0) {
 		wpa_printf(MSG_DEBUG, "FT: Failed to calculate MIC");
 		pos = NULL;
@@ -2834,6 +2998,7 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 
 fail:
 	wpa_ft_parse_ies_free(&parse);
+	wpabuf_free(extra);
 	return pos;
 }
 
@@ -2951,12 +3116,13 @@ static int wpa_ft_psk_pmk_r1(struct wpa_state_machine *sm,
 	const u8 *ssid = wpa_auth->conf.ssid;
 	size_t ssid_len = wpa_auth->conf.ssid_len;
 	int pairwise;
+	int vlan_id = 0;
 
 	pairwise = sm->pairwise;
 
 	for (;;) {
 		pmk = wpa_ft_get_psk(wpa_auth, sm->addr, sm->p2p_dev_addr,
-				     pmk);
+				     pmk, &vlan_id);
 		if (pmk == NULL)
 			break;
 
@@ -2978,6 +3144,16 @@ static int wpa_ft_psk_pmk_r1(struct wpa_state_machine *sm,
 			*out_pairwise = pairwise;
 		os_memcpy(sm->PMK, pmk, PMK_LEN);
 		sm->pmk_len = PMK_LEN;
+#ifndef CONFIG_NO_VLAN
+		if (out_vlan && vlan_id) {
+			/* The VLAN ID of the PSK replaces the VLAN of the STA
+			 * as in wpa_auth_update_vlan() after the 4-way
+			 * handshake. */
+			os_memset(out_vlan, 0, sizeof(*out_vlan));
+			out_vlan->notempty = 1;
+			out_vlan->untagged = vlan_id;
+		} else
+#endif /* CONFIG_NO_VLAN */
 		if (out_vlan &&
 		    wpa_ft_get_vlan(sm->wpa_auth, sm->addr, out_vlan) < 0) {
 			wpa_printf(MSG_DEBUG, "FT: vlan not available for STA "
@@ -3016,11 +3192,20 @@ static int wpa_ft_set_key_mgmt(struct wpa_state_machine *sm,
 			       struct wpa_ft_ies *parse)
 {
 	int key_mgmt, ciphers;
+	struct wpa_auth_config *conf = &sm->wpa_auth->conf;
 
 	if (sm->wpa_key_mgmt)
 		return 0;
 
-	key_mgmt = parse->key_mgmt & sm->wpa_auth->conf.wpa_key_mgmt;
+	/* In WPA3-Personal Compatibility Mode (RSN Overriding), the SAE and
+	 * FT-SAE AKMs are advertised only in the RSNE Override element(s), not
+	 * in the base RSNE. A STA that selected such an AKM signals it in the
+	 * FT authentication RSNE, so validate the requested AKM against the RSN
+	 * Override key_mgmt suites in addition to the base configuration
+	 * (matching wpa_validate_wpa_ie() for (re)association). */
+	key_mgmt = parse->key_mgmt & (conf->wpa_key_mgmt |
+				      conf->rsn_override_key_mgmt |
+				      conf->rsn_override_key_mgmt_2);
 	if (!key_mgmt) {
 		wpa_printf(MSG_DEBUG, "FT: Invalid key mgmt (0x%x) from "
 			   MACSTR, parse->key_mgmt, MAC2STR(sm->addr));
@@ -3034,13 +3219,21 @@ static int wpa_ft_set_key_mgmt(struct wpa_state_machine *sm,
 #endif /* CONFIG_SHA384 */
 	else if (key_mgmt & WPA_KEY_MGMT_FT_PSK)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+#ifdef CONFIG_SAE
+	else if (key_mgmt & WPA_KEY_MGMT_FT_SAE)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_SAE;
+	else if (key_mgmt & WPA_KEY_MGMT_FT_SAE_EXT_KEY)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_SAE_EXT_KEY;
+#endif /* CONFIG_SAE */
 #ifdef CONFIG_FILS
 	else if (key_mgmt & WPA_KEY_MGMT_FT_FILS_SHA256)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_FILS_SHA256;
 	else if (key_mgmt & WPA_KEY_MGMT_FT_FILS_SHA384)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_FILS_SHA384;
 #endif /* CONFIG_FILS */
-	ciphers = parse->pairwise_cipher & sm->wpa_auth->conf.rsn_pairwise;
+	ciphers = parse->pairwise_cipher & (conf->rsn_pairwise |
+					    conf->rsn_override_pairwise |
+					    conf->rsn_override_pairwise_2);
 	if (!ciphers) {
 		wpa_printf(MSG_DEBUG, "FT: Invalid pairwise cipher (0x%x) from "
 			   MACSTR,
@@ -3480,6 +3673,7 @@ int wpa_ft_validate_reassoc(struct wpa_state_machine *sm, const u8 *ies,
 	size_t kck_len;
 	struct wpa_auth_config *conf;
 	int retval = WLAN_STATUS_UNSPECIFIED_FAILURE;
+	struct wpabuf *extra = NULL;
 
 	if (sm == NULL)
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
@@ -3612,6 +3806,12 @@ int wpa_ft_validate_reassoc(struct wpa_state_machine *sm, const u8 *ies,
 		count += ieee802_11_ie_count(parse.ric, parse.ric_len);
 	if (parse.rsnxe)
 		count++;
+	if (parse.rsn_selection) {
+		extra = wpabuf_alloc_copy(parse.rsn_selection - 6,
+					  parse.rsn_selection_len + 6);
+		if (extra)
+			count++;
+	}
 	if (parse.fte_elem_count != count) {
 		wpa_printf(MSG_DEBUG, "FT: Unexpected IE count in MIC "
 			   "Control: received %u expected %u",
@@ -3626,6 +3826,9 @@ int wpa_ft_validate_reassoc(struct wpa_state_machine *sm, const u8 *ies,
 		kck = sm->PTK.kck;
 		kck_len = sm->PTK.kck_len;
 	}
+	wpa_printf(MSG_DEBUG,
+		   "FT: Calculate FTE MIC for validating Reassociation Request frame - element count %d",
+		   count);
 	if (wpa_ft_mic(sm->wpa_key_mgmt, kck, kck_len,
 		       sm->addr, sm->wpa_auth->addr, 5,
 		       parse.mdie - 2, parse.mdie_len + 2,
@@ -3634,7 +3837,7 @@ int wpa_ft_validate_reassoc(struct wpa_state_machine *sm, const u8 *ies,
 		       parse.ric, parse.ric_len,
 		       parse.rsnxe ? parse.rsnxe - 2 : NULL,
 		       parse.rsnxe ? parse.rsnxe_len + 2 : 0,
-		       NULL,
+		       extra,
 		       mic) < 0) {
 		wpa_printf(MSG_DEBUG, "FT: Failed to calculate MIC");
 		goto out;
@@ -3712,6 +3915,7 @@ int wpa_ft_validate_reassoc(struct wpa_state_machine *sm, const u8 *ies,
 	retval = WLAN_STATUS_SUCCESS;
 out:
 	wpa_ft_parse_ies_free(&parse);
+	wpabuf_free(extra);
 	return retval;
 }
 
@@ -3724,7 +3928,7 @@ int wpa_ft_action_rx(struct wpa_state_machine *sm, const u8 *data, size_t len)
 	u8 action;
 	struct ft_rrb_frame *frame;
 
-	if (sm == NULL)
+	if (!sm || !wpa_key_mgmt_ft(sm->wpa_key_mgmt))
 		return -1;
 
 	/*

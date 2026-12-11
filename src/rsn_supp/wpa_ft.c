@@ -199,6 +199,7 @@ int wpa_sm_set_ft_params(struct wpa_sm *sm, const u8 *ies, size_t ies_len)
  * @ric_ies_len: Length of ric_ies buffer in octets
  * @ap_mdie: Mobility Domain IE from the target AP
  * @omit_rsnxe: Whether RSNXE is omitted from Reassociation Request frame
+ * @assoc: Whether this is for a Reasssociation Request frame
  * Returns: Pointer to buffer with IEs or %NULL on failure
  *
  * Caller is responsible for freeing the returned buffer with os_free();
@@ -208,7 +209,7 @@ static u8 * wpa_ft_gen_req_ies(struct wpa_sm *sm, size_t *len,
 			       const u8 *kck, size_t kck_len,
 			       const u8 *target_ap,
 			       const u8 *ric_ies, size_t ric_ies_len,
-			       const u8 *ap_mdie, int omit_rsnxe)
+			       const u8 *ap_mdie, int omit_rsnxe, bool assoc)
 {
 	size_t buf_len;
 	u8 *buf, *pos, *ftie_len, *ftie_pos, *fte_mic, *elem_count;
@@ -220,6 +221,7 @@ static u8 * wpa_ft_gen_req_ies(struct wpa_sm *sm, size_t *len,
 	int rsnxe_used;
 	int res;
 	u8 mic_control;
+	struct wpabuf *extra = NULL;
 
 	sm->ft_completed = 0;
 	sm->ft_reassoc_completed = 0;
@@ -454,36 +456,81 @@ static u8 * wpa_ft_gen_req_ies(struct wpa_sm *sm, size_t *len,
 
 	if (kck) {
 		/*
-		 * IEEE Std 802.11r-2008, 11A.8.4
+		 * IEEE P802.11REVmf/D4.0, 13.8.4 and WPA3 spec 4.0
 		 * MIC shall be calculated over:
-		 * non-AP STA MAC address
-		 * Target AP MAC address
+		 * FTO's MAC address
+		 * Target FTR's MAC address
 		 * Transaction seq number (5 for ReassocReq, 3 otherwise)
-		 * RSN IE
-		 * MDIE
-		 * FTIE (with MIC field set to 0)
+		 * RSIE
+		 * MDE
+		 * FTE (with MIC field set to 0)
 		 * RIC-Request (if present)
 		 * RSNXE (if present)
+		 * Non-AP STA MAC address corresponding to all the rquested
+		 *     links in increasing order of link ID if Basic MLE is
+		 *     included in the Reassociation Request frame
+		 * RSN Selection element when RSN overriding is used and this
+		 *     MIC is for a Reassociation Request frame
 		 */
 		/* Information element count */
 		*elem_count = 3 + ieee802_11_ie_count(ric_ies, ric_ies_len);
 		if (rsnxe_len)
 			*elem_count += 1;
+
+		/* WPA3 spec v4.0 is not exactly clear on the rule when to
+		 * include the RSN Selection element: "when RSN overriding is
+		 * used with the FT protocol". If this were to be done when the
+		 * STA supports RSNO but the target AP does not, the AP would be
+		 * unlikely to be able to accept this MIC, so interpret the rule
+		 * to be based on the AP advertising RSNOE/RSNOE2 in addition to
+		 * STA supporting RSNO. */
+		if (assoc && sm->rsn_override != RSN_OVERRIDE_NOT_USED &&
+		    (sm->ap_rsne_override || sm->ap_rsne_override_2)) {
+			extra = wpabuf_alloc(2 + 4 + 1);
+			if (!extra) {
+				os_free(buf);
+				return NULL;
+			}
+			wpabuf_put_u8(extra, WLAN_EID_VENDOR_SPECIFIC);
+			wpabuf_put_u8(extra, 4 + 1);
+			wpabuf_put_be32(extra, RSN_SELECTION_IE_VENDOR_TYPE);
+			if (sm->rsn_override == RSN_OVERRIDE_RSNE)
+				wpabuf_put_u8(extra, RSN_SELECTION_RSNE);
+			else if (sm->rsn_override == RSN_OVERRIDE_RSNE_OVERRIDE)
+				wpabuf_put_u8(extra,
+					      RSN_SELECTION_RSNE_OVERRIDE);
+			else if (sm->rsn_override ==
+				 RSN_OVERRIDE_RSNE_OVERRIDE_2) {
+				wpabuf_put_u8(extra,
+					      RSN_SELECTION_RSNE_OVERRIDE_2);
+			} else {
+				os_free(buf);
+				wpabuf_free(extra);
+				return NULL;
+			}
+			*elem_count += 1;
+		}
+
+		wpa_printf(MSG_DEBUG,
+			   "FT: Calculate FTE MIC - element count %d, omit_rsnxe=%d",
+			   *elem_count, omit_rsnxe);
 		if (wpa_ft_mic(sm->key_mgmt, kck, kck_len,
 			       sm->own_addr, target_ap, 5,
 			       ((u8 *) mdie) - 2, 2 + sizeof(*mdie),
 			       ftie_pos, 2 + *ftie_len,
 			       (u8 *) rsnie, 2 + rsnie->len, ric_ies,
 			       ric_ies_len, rsnxe_len ? rsnxe : NULL, rsnxe_len,
-			       NULL,
+			       extra,
 			       fte_mic) < 0) {
 			wpa_printf(MSG_INFO, "FT: Failed to calculate MIC");
 			os_free(buf);
+			wpabuf_free(extra);
 			return NULL;
 		}
 	}
 
 	*len = pos - buf;
+	wpabuf_free(extra);
 
 	return buf;
 }
@@ -537,9 +584,12 @@ int wpa_ft_prepare_auth_request(struct wpa_sm *sm, const u8 *mdie)
 		wpa_printf(MSG_INFO, "FT: Failed to generate a new SNonce");
 		return -1;
 	}
+	if (wpa_sm_rsn_overriding_supported(sm))
+		rsn_set_snonce_cookie(sm->snonce);
 
 	ft_ies = wpa_ft_gen_req_ies(sm, &ft_ies_len, NULL, sm->pmk_r0_name,
-				    NULL, 0, sm->bssid, NULL, 0, mdie, 0);
+				    NULL, 0, sm->bssid, NULL, 0, mdie, 0,
+				    false);
 	if (ft_ies) {
 		wpa_sm_update_ft_ies(sm, sm->mobility_domain,
 				     ft_ies, ft_ies_len);
@@ -679,7 +729,12 @@ int wpa_ft_process_response(struct wpa_sm *sm, const u8 *ies, size_t ies_len,
 		goto fail;
 	}
 
-	if (sm->mfp == 2 && !(parse.rsn_capab & WPA_CAPABILITY_MFPC)) {
+	/* Ignore this FT-specific check for PMF is RSNO is enabled since the
+	 * FT Authentication frame and FT Action frame cases do not include the
+	 * RSNOE/RSNO2E/RSNXEO and the target AP capabilities are handled for
+	 * association. */
+	if (sm->mfp == 2 && !(parse.rsn_capab & WPA_CAPABILITY_MFPC) &&
+	    !wpa_sm_rsn_overriding_supported(sm)) {
 		wpa_printf(MSG_INFO,
 			   "FT: Target AP does not support PMF, but local configuration requires that");
 		goto fail;
@@ -745,7 +800,8 @@ int wpa_ft_process_response(struct wpa_sm *sm, const u8 *ies, size_t ies_len,
 				    kck, kck_len, bssid,
 				    ric_ies, ric_ies_len,
 				    parse.mdie ? parse.mdie - 2 : NULL,
-				    !sm->ap_rsnxe);
+				    !sm->ap_rsnxe &&
+				    !sm->ap_rsnxe_override, true);
 	if (ft_ies) {
 		wpa_sm_update_ft_ies(sm, sm->mobility_domain,
 				     ft_ies, ft_ies_len);
@@ -1036,6 +1092,7 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 	int own_rsnxe_used;
 	size_t mic_len;
 	int ret = -1;
+	struct wpabuf *extra = NULL;
 
 	os_memset(&parse, 0, sizeof(parse));
 
@@ -1142,6 +1199,33 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 		count += ieee802_11_ie_count(parse.ric, parse.ric_len);
 	if (parse.rsnxe)
 		count++;
+
+	if (parse.rsnoe || parse.rsno2e) {
+		extra = wpabuf_alloc(parse.rsnoe_len + 6 +
+				     parse.rsno2e_len + 6 +
+				     parse.rsnxoe_len + 6);
+		if (!extra)
+			goto fail;
+
+		if (parse.rsnoe) {
+			wpabuf_put_data(extra, parse.rsnoe - 6,
+					parse.rsnoe_len + 6);
+			count++;
+		}
+
+		if (parse.rsno2e) {
+			wpabuf_put_data(extra, parse.rsno2e - 6,
+					parse.rsno2e_len + 6);
+			count++;
+		}
+
+		if (parse.rsnxoe) {
+			wpabuf_put_data(extra, parse.rsnxoe - 6,
+					parse.rsnxoe_len + 6);
+			count++;
+		}
+	}
+
 	if (parse.fte_elem_count != count) {
 		wpa_printf(MSG_DEBUG, "FT: Unexpected IE count in MIC "
 			   "Control: received %u expected %u",
@@ -1157,6 +1241,9 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 		kck_len = sm->ptk.kck_len;
 	}
 
+	wpa_printf(MSG_DEBUG,
+		   "FT: Calculate FTE MIC for validating Reassociation Response frame - element count %d",
+		   count);
 	if (wpa_ft_mic(sm->key_mgmt, kck, kck_len, sm->own_addr, src_addr, 6,
 		       parse.mdie - 2, parse.mdie_len + 2,
 		       parse.ftie - 2, parse.ftie_len + 2,
@@ -1164,7 +1251,7 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 		       parse.ric, parse.ric_len,
 		       parse.rsnxe ? parse.rsnxe - 2 : NULL,
 		       parse.rsnxe ? parse.rsnxe_len + 2 : 0,
-		       NULL,
+		       extra,
 		       mic) < 0) {
 		wpa_printf(MSG_DEBUG, "FT: Failed to calculate MIC");
 		goto fail;
@@ -1178,7 +1265,17 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 		goto fail;
 	}
 
-	if (parse.fte_rsnxe_used && !sm->ap_rsnxe) {
+	/* When using RSN overriding, the AP may advertise the RSNXE only in the
+	 * RSNXE Override element and omit the standard RSNXE from Beacon/Probe
+	 * Response frames (rsn_override_omit_rsnxe=1). The negotiated RSNXE is
+	 * then stored in sm->ap_rsnxe_override rather than sm->ap_rsnxe, so
+	 * accept the override RSNXE as satisfying the FTE RSNXE-Used indication
+	 * instead of spuriously rejecting the valid, MIC-verified
+	 * Reassociation Response frame.
+	 */
+	if (parse.fte_rsnxe_used && !sm->ap_rsnxe &&
+	    !(sm->rsn_override != RSN_OVERRIDE_NOT_USED &&
+	      sm->ap_rsnxe_override && sm->ap_rsnxe_override_len)) {
 		wpa_printf(MSG_INFO,
 			   "FT: FTE indicated that AP uses RSNXE, but RSNXE was not included in Beacon/Probe Response frames");
 		goto fail;
@@ -1231,6 +1328,66 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 		goto fail;
 	}
 
+	if (wpa_sm_rsn_overriding_supported(sm) &&
+	    ((sm->ap_rsne_override && !parse.rsnoe) ||
+	     (!sm->ap_rsne_override && parse.rsnoe) ||
+	     (sm->ap_rsne_override && parse.rsnoe &&
+	      (sm->ap_rsne_override_len != parse.rsnoe_len + 6 ||
+	       os_memcmp(sm->ap_rsne_override, parse.rsnoe - 6,
+			 sm->ap_rsne_override_len) != 0)))) {
+		wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+			"FT: RSNE Override element mismatch between Beacon/ProbeResp and FT protocol Reassociation Response frame");
+		wpa_hexdump(MSG_INFO,
+			    "RSNE Override element in Beacon/ProbeResp",
+			    sm->ap_rsne_override,
+			    sm->ap_rsne_override_len);
+		if (parse.rsnoe)
+			wpa_hexdump(MSG_INFO,
+				    "RSNE Override element in FT protocol Reassociation Response frame",
+				    parse.rsnoe - 6, parse.rsnoe_len + 6);
+		goto fail;
+	}
+
+	if (wpa_sm_rsn_overriding_supported(sm) &&
+	    ((sm->ap_rsne_override_2 && !parse.rsno2e) ||
+	     (!sm->ap_rsne_override_2 && parse.rsno2e) ||
+	     (sm->ap_rsne_override_2 && parse.rsno2e &&
+	      (sm->ap_rsne_override_2_len != parse.rsno2e_len + 6 ||
+	       os_memcmp(sm->ap_rsne_override_2, parse.rsno2e - 6,
+			 sm->ap_rsne_override_2_len) != 0)))) {
+		wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+			"RSN: RSNE Override 2 element mismatch between Beacon/ProbeResp and FT protocol Reassociation Response frame");
+		wpa_hexdump(MSG_INFO,
+			    "RSNE Override 2 element in Beacon/ProbeResp",
+			    sm->ap_rsne_override_2,
+			    sm->ap_rsne_override_2_len);
+		if (parse.rsno2e)
+			wpa_hexdump(MSG_INFO,
+				    "RSNE Override 2 element in FT protocol Reassociation Response frame",
+				    parse.rsno2e - 6, parse.rsno2e_len + 6);
+		goto fail;
+	}
+
+	if (wpa_sm_rsn_overriding_supported(sm) &&
+	    ((sm->ap_rsnxe_override && !parse.rsnxoe) ||
+	     (!sm->ap_rsnxe_override && parse.rsnxoe) ||
+	     (sm->ap_rsnxe_override && parse.rsnxoe &&
+	      (sm->ap_rsnxe_override_len != parse.rsnxoe_len + 6 ||
+	       os_memcmp(sm->ap_rsnxe_override, parse.rsnxoe - 6,
+			 sm->ap_rsnxe_override_len) != 0)))) {
+		wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+			"RSN: RSNXE Override element mismatch between Beacon/ProbeResp and FT protocol Reassociation Response frame");
+		wpa_hexdump(MSG_INFO,
+			    "RSNXE Override element in Beacon/ProbeResp",
+			    sm->ap_rsnxe_override,
+			    sm->ap_rsnxe_override_len);
+		if (parse.rsnxoe)
+			wpa_hexdump(MSG_INFO,
+				    "RSNXE Override element in FT protocol Reassociation Response frame",
+				    parse.rsnxoe - 6, parse.rsnxoe_len + 6);
+		goto fail;
+	}
+
 #ifdef CONFIG_OCV
 	if (wpa_sm_ocv_enabled(sm)) {
 		struct wpa_channel_info ci;
@@ -1279,6 +1436,7 @@ int wpa_ft_validate_reassoc_resp(struct wpa_sm *sm, const u8 *ies,
 	ret = 0;
 fail:
 	wpa_ft_parse_ies_free(&parse);
+	wpabuf_free(extra);
 	return ret;
 }
 
@@ -1316,7 +1474,8 @@ int wpa_ft_start_over_ds(struct wpa_sm *sm, const u8 *target_ap,
 	}
 
 	ft_ies = wpa_ft_gen_req_ies(sm, &ft_ies_len, NULL, sm->pmk_r0_name,
-				    NULL, 0, target_ap, NULL, 0, mdie, 0);
+				    NULL, 0, target_ap, NULL, 0, mdie, 0,
+				    false);
 	if (ft_ies) {
 		sm->over_the_ds_in_progress = 1;
 		os_memcpy(sm->target_ap, target_ap, ETH_ALEN);

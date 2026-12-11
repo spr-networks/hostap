@@ -83,7 +83,7 @@ static inline int ieee802_11_get_mib_sta(struct hostapd_data *hapd,
 #endif /* NEED_AP_MLME */
 u16 hostapd_own_capab_info(struct hostapd_data *hapd);
 void ap_ht2040_timeout(void *eloop_data, void *user_data);
-u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid,
+u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid, size_t max_len,
 			   bool mbssid_complete);
 u8 * hostapd_eid_qos_map_set(struct hostapd_data *hapd, u8 *eid);
 u8 * hostapd_eid_supp_rates(struct hostapd_data *hapd, u8 *eid);
@@ -179,7 +179,7 @@ void hostapd_tx_status(struct hostapd_data *hapd, const u8 *addr,
 void ieee802_11_rx_from_unknown(struct hostapd_data *hapd, const u8 *src,
 				int wds);
 u8 * hostapd_eid_assoc_comeback_time(struct hostapd_data *hapd,
-				     struct sta_info *sta, u8 *eid);
+				     struct sta_info *sta, u8 *eid, u8 *end);
 void ieee802_11_sa_query_action(struct hostapd_data *hapd,
 				const struct ieee80211_mgmt *mgmt,
 				size_t len);
@@ -353,5 +353,13 @@ void hostapd_get_uhr_capab(struct hostapd_data *hapd,
 			   const struct ieee80211_uhr_capabilities *src,
 			   struct ieee80211_uhr_capabilities *dest,
 			   size_t len);
+
+bool hostapd_find_auth_comeback_sta(struct hostapd_data *hapd, const u8 *addr,
+				    const u8 *ies, size_t ies_len,
+				    struct hostapd_data **o_hapd,
+				    struct sta_info **o_sta);
+void hostapd_remove_existing_sta(struct hostapd_data *hapd, const u8 *addr);
+u8 * hostapd_add_auth_comeback(struct hostapd_data *hapd, struct sta_info *sta,
+			       u8 *pos, size_t max_len, u16 auth_alg);
 
 #endif /* IEEE802_11_H */

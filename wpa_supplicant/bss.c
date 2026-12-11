@@ -1391,6 +1391,41 @@ const u8 * wpa_bss_get_ie_ext(const struct wpa_bss *bss, u8 ext)
 
 
 /**
+ * wpa_bss_get_time_zone - Fetch the advertised time zone from a BSS entry
+ * @bss: BSS table entry
+ * @buf: Buffer for returning the time zone string
+ * @buflen: Length of the buffer in octets
+ * Returns: Length of the time zone string or -1 if not available
+ *
+ * This function fetches the Time Zone element (IEEE Std 802.11) from the
+ * Probe Response or Beacon frame elements of the BSS entry. The returned
+ * string is in the format specified in IEEE Std 1003.1 for the TZ environment
+ * variable. Since consumers may use the string to configure the local time
+ * zone, any element containing characters outside printable ASCII is
+ * rejected rather than returned.
+ */
+int wpa_bss_get_time_zone(const struct wpa_bss *bss, char *buf, size_t buflen)
+{
+	const u8 *ie;
+	size_t len, i;
+
+	ie = wpa_bss_get_ie(bss, WLAN_EID_TIME_ZONE);
+	if (!ie || ie[1] == 0 || (size_t) ie[1] + 1 > buflen)
+		return -1;
+
+	len = ie[1];
+	for (i = 0; i < len; i++) {
+		if (ie[2 + i] < 32 || ie[2 + i] > 126)
+			return -1;
+	}
+
+	os_memcpy(buf, &ie[2], len);
+	buf[len] = '\0';
+	return len;
+}
+
+
+/**
  * wpa_bss_get_vendor_ie - Fetch a vendor information element from a BSS entry
  * @bss: BSS table entry
  * @vendor_type: Vendor type (four octets starting the IE payload)
@@ -1720,6 +1755,17 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 	const u8 *ies_pos = wpa_bss_ie_ptr(bss);
 	size_t ies_len = bss->ie_len ? bss->ie_len : bss->beacon_ie_len;
 
+	if (wpas_security_profile_active(wpa_s) && ssid->security_profiles) {
+		const u8 *sp;
+
+		/* A security profile match is sufficient to allow the link to
+		 * be used. */
+		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+		if (security_profile_select_best(sp, ssid->security_profiles,
+						 NULL, 0))
+			return true;
+	}
+
 	if (ieee802_11_parse_elems(ies_pos, ies_len, &elems, 0) ==
 	    ParseFailed) {
 		wpa_dbg(wpa_s, MSG_DEBUG, "MLD: Failed to parse elements");
@@ -1776,7 +1822,8 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 
 		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
 
-		sp_key_mgmt = security_profile_get_key_mgmt(sp, ssid->key_mgmt);
+		sp_key_mgmt = security_profile_get_key_mgmt(
+			sp, ssid->key_mgmt, ssid->security_profiles);
 		if (!sp_key_mgmt ||
 		    !(ssid->pairwise_cipher & WPA_CIPHER_GCMP_256))
 			goto no_sp_match;
@@ -1793,8 +1840,8 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 				sp_key_mgmt);
 			wpa_ie.key_mgmt |= sp_key_mgmt;
 		}
-	no_sp_match:
 	}
+no_sp_match:
 
 	wpa_ie.key_mgmt &= ~(WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK |
 			     WPA_KEY_MGMT_PSK_SHA256);
@@ -2550,4 +2597,13 @@ const u8 * wpa_bss_get_rsnxe(struct wpa_supplicant *wpa_s,
 
 out:
 	return wpa_bss_get_ie(bss, WLAN_EID_RSNX);
+}
+
+
+bool wpa_bss_security_profile_enabled(const struct wpa_bss *bss, int profile)
+{
+	const u8 *sp;
+
+	sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+	return security_profile_is_enabled(sp, profile);
 }

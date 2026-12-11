@@ -15,6 +15,8 @@
 #include "common/wpa_common.h"
 #ifdef CONFIG_SAE
 #include "common/sae.h"
+#else /* CONFIG_SAE */
+struct sae_pt;
 #endif /* CONFIG_SAE */
 
 #ifdef __cplusplus
@@ -58,6 +60,7 @@ struct pasn_data {
 	int group_cipher;
 	int group_mgmt_cipher;
 	u16 rsn_capab;
+	const struct security_profile_entry *sec_profile;
 
 #ifdef CONFIG_SAE
 	struct sae_pt *pt;
@@ -85,7 +88,7 @@ struct pasn_data {
 	 * Extra elements to add into Authentication frames. These can be used,
 	 * e.g., for Wi-Fi Aware use cases.
 	 */
-	const u8 *extra_ies;
+	u8 *extra_ies;
 	size_t extra_ies_len;
 
 	/* Security Profile element to include in PASN Auth frame 1 only. */
@@ -154,6 +157,9 @@ struct pasn_data {
 	 * PMKSA is available.
 	 */
 	unsigned int test_random_pmkid_count;
+
+	/* Whether to use uncompressed public key format in ECDH */
+	bool uncompressed;
 #endif /* CONFIG_TESTING_OPTIONS */
 	int network_id;
 	void *network_ctx;
@@ -213,6 +219,18 @@ struct pasn_data {
 	int (*prepare_data_element)(void *ctx, const u8 *peer_addr);
 
 	int (*parse_data_element)(void *ctx, const u8 *data, size_t len);
+
+	/**
+	 * verify_auth2 - Additional validation of auth 2 before auth 3 is sent
+	 * @ctx: Callback context from cb_ctx
+	 * @peer_addr: MAC address of the responder
+	 * Returns: 0 to continue, or non-zero to abort the exchange
+	 *
+	 * Called by the initiator after auth 2, including SAE, has been
+	 * processed, so that the caller can authenticate elements of auth 2
+	 * using the SAE state before confirming the exchange.
+	 */
+	int (*verify_auth2)(void *ctx, const u8 *peer_addr);
 #ifdef CONFIG_ENC_ASSOC
 	int (*eppke_set_key)(void *ctx, enum wpa_alg alg, const u8 *addr,
 			     int vlan_id, const u8 *key, size_t key_len);

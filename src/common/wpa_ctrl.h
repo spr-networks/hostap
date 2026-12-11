@@ -256,15 +256,65 @@ extern "C" {
 #define NAN_BOOTSTRAP_SUCCESS "NAN-BOOTSTRAP-SUCCESS "
 #define NAN_BOOTSTRAP_FAILURE "NAN-BOOTSTRAP-FAILURE "
 #define NAN_NIK_RECEIVED "NAN-NIK-RECEIVED "
+/* A paired peer updated or revoked its Public Key Record:
+ * addr=<peer NMI> iik=<IIK> revoked=<0/1>
+ */
+#define NAN_PKR_UPDATE "NAN-PKR-UPDATE "
 #define NAN_PAIRING_REQUEST "NAN-PAIRING-REQUEST "
 #define NAN_PEER_SCHEDULE_CHANGED "NAN-PEER-SCHEDULE-CHANGED "
 #define NAN_SCHEDULE_UPDATE_DONE "NAN-SCHEDULE-UPDATE-DONE "
+
+/* IDP events */
+/* IDP-REQUEST: Incoming IDP request pending user accept/reject
+ * peer=<MAC address> role=<ap|sta>
+ * No session= field - session is only created on accept.
+ */
+#define IDP_EVENT_REQUEST "IDP-REQUEST "
+/* IDP-TERMINATED: IDP session terminated
+ * session=<id> peer=<MAC address> reason=<code>
+ */
+#define IDP_EVENT_TERMINATED "IDP-TERMINATED "
+/* IDP-REJECTED: Initiator notified that responder rejected the request
+ * peer=<MAC address> session=<id>
+ */
+#define IDP_EVENT_REJECTED "IDP-REJECTED "
+/* IDP-NEGOTIATION-SUCCESS: IDP PASN negotiation completed successfully
+ * peer=<MAC address>
+ */
+#define IDP_EVENT_NEGOTIATION_SUCCESS "IDP-NEGOTIATION-SUCCESS "
+
+/* IDP-ESTABLISHED: IDP data path is active and peer is connected
+ * role=<ap|sta> peer=<NMI> mac_addr=<peer IDP interface MAC address>
+ * Indicated on AP side when STA associates (AP-STA-CONNECTED equivalent).
+ * Indicated on STA side when STA connects (CTRL-EVENT-CONNECTED equivalent).
+ */
+#define IDP_EVENT_ESTABLISHED "IDP-ESTABLISHED "
+
+/* IDP-TERM-REQUEST: Peer has sent a termination request - upper layer must
+ * respond with IDP_TERM_RESPONSE peer=<MAC address> accept|reject within 10
+ * seconds. If no response is received the request is auto-accepted.
+ * peer=<MAC> session=<id> reason=<code> mode=<2|3> ndp=<0|1>
+ */
+#define IDP_EVENT_TERM_REQUEST "IDP-TERM-REQUEST "
 
 /* NAN Pairing status
  * addr=<peer address> akmp=<SAE|PASN> cipher=<CCMP|GCMP-256>
  * status=<success|failure> [nd_pmk=<hex>]
  */
 #define NAN_PAIRING_STATUS "NAN-PAIRING-STATUS "
+
+/* NAN Connection Management security association terminated
+ * addr=<peer NMI> sa=<npksa|nm_tksa|nd_tksa>
+ * [init_ndi=<Initiator NDI> resp_ndi=<Responder NDI>]
+ * locally_generated=<0|1>
+ */
+#define NAN_CM_TERMINATED "NAN-CM-TERMINATED "
+
+/* NAN Connection Management ND-TK of an NDP rekeyed
+ * addr=<peer NMI> ndp_id=<NDP ID> init_ndi=<Initiator NDI>
+ * resp_ndi=<Responder NDI>
+ */
+#define NAN_CM_ND_TK_REKEYED "NAN-CM-ND-TK-REKEYED "
 
 /* NAN local schedule channel evacuation.
  * parameters: map_id=<map_id> freq=<freq>
@@ -559,6 +609,7 @@ extern "C" {
 #define WPA_BSS_MASK_RNR		BIT(25)
 #define WPA_BSS_MASK_ML			BIT(26)
 #define WPA_BSS_MASK_AP_MLD_ADDR	BIT(27)
+#define WPA_BSS_MASK_TIME_ZONE		BIT(28)
 
 
 /* VENDOR_ELEM_* frame id values */

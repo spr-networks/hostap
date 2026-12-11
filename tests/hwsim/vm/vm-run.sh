@@ -12,13 +12,16 @@ else
 	LOGS=/tmp/hwsim-test-logs
 fi
 
-# increase the memory size if you want to run with valgrind, 512 MB works
-MEMORY=256
+# increase the memory size if you want to run with valgrind
+MEMORY=768
+
+# Directory on the host system that is used as the root filesystem on the guest
+ROOTFS=/
 
 # Some ubuntu systems (notably 12.04) have issues with this - since the guest
 # mounts as read-only it should be safe to not specify ,readonly. Override in
 # vm-config if needed (see below)
-ROTAG=,readonly
+ROTAG=,readonly=on
 
 # set this to ttyS0 to see kvm messages (if something doesn't work)
 KVMOUT=ttyS1
@@ -42,6 +45,8 @@ fi
 if [ -z "$KERNEL" ] ; then
 	if [ -e $KERNELDIR/arch/x86_64/boot/bzImage ]; then
 		KERNEL=$KERNELDIR/arch/x86_64/boot/bzImage
+	elif [ -e $KERNELDIR/arch/arm64/boot/Image ]; then
+		KERNEL=$KERNELDIR/arch/arm64/boot/Image
 	elif [ -e $KERNELDIR/linux ]; then
 		KERNEL=$KERNELDIR/linux
 	else
@@ -123,7 +128,7 @@ if [ -x $KERNEL ]; then
 	unset KVM
 else
 	KVM=kvm
-	for kvmprog in kvm qemu-kvm; do
+	for kvmprog in kvm qemu-kvm qemu-system-aarch64; do
 		if $kvmprog --version &> /dev/null; then
 			KVM=$kvmprog
 			break
@@ -131,10 +136,11 @@ else
 	done
 fi
 
-argsfile=$(mktemp)
+argsfile=$(mktemp -p "$ROOTFS/tmp")
 if [ $? -ne 0 ] ; then
 	exit 2
 fi
+vmargsfile=/tmp/$(basename "$argsfile")
 function finish {
 	rm -f $argsfile
 }
@@ -157,7 +163,7 @@ A+="TIMEWARP=$TIMEWARP "
 A+="MODULEDIR=$MODULEDIR "
 A+="TELNET=$TELNET_ARG "
 A+="EPATH=$EPATH "
-A+="ARGS=$argsfile "
+A+="ARGS=$vmargsfile "
 A+="console=$KVMOUT "
 COMMITID="$(git rev-parse HEAD)"
 if [ -n "$COMMITID" ]; then
@@ -166,6 +172,8 @@ fi
 A+="ro"
 
 if [ -z $KVM ]; then
+	A+=" TIMETRAVEL=1"
+
 	UML_ARGS="mem=${MEMORY}M \
 	     LOGDIR=$LOGDIR \
 	     umid=hwsim-$DATE \
@@ -190,7 +198,7 @@ else
 	    $KVMARGS \
 	    -m $MEMORY \
 	    -nographic \
-	    -fsdev local,security_model=none,id=fsdev-root,path=/$ROTAG \
+	    -fsdev local,security_model=none,id=fsdev-root,path=$ROOTFS$ROTAG \
 	    -device virtio-9p-pci,id=fs-root,fsdev=fsdev-root,mount_tag=/dev/root \
 	    -fsdev local,security_model=none,id=fsdev-logs,path="$LOGDIR",writeout=immediate \
 	    -device virtio-9p-pci,id=fs-logs,fsdev=fsdev-logs,mount_tag=logshare \

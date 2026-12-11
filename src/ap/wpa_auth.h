@@ -341,6 +341,7 @@ struct wpa_auth_config {
 
 	u8 security_profile[257];
 	size_t security_profile_len;
+	bool pqc_enabled;
 };
 
 typedef enum {
@@ -541,6 +542,11 @@ int wpa_auth_pmksa_add_preauth(struct wpa_authenticator *wpa_auth,
 int wpa_auth_pmksa_add_sae(struct wpa_authenticator *wpa_auth, const u8 *addr,
 			   const u8 *pmk, size_t pmk_len, const u8 *pmkid,
 			   int akmp, bool is_ml, int vlan_id);
+int wpa_auth_pmksa_add_pmkid_only(struct wpa_authenticator *wpa_auth,
+				  const u8 *addr, const u8 *pmk,
+				  size_t pmk_len, const u8 *pmkid, int akmp);
+void wpa_auth_pmksa_remove_pmkid(struct wpa_authenticator *wpa_auth,
+				 const u8 *pmkid);
 void wpa_auth_add_sae_pmkid(struct wpa_state_machine *sm, const u8 *pmkid);
 int wpa_auth_pmksa_add2(struct wpa_authenticator *wpa_auth, const u8 *addr,
 			const u8 *pmk, size_t pmk_len, const u8 *pmkid,
@@ -574,6 +580,8 @@ void wpa_auth_pmksa_set_to_sm(struct rsn_pmksa_cache_entry *pmksa,
 			      struct wpa_state_machine *sm,
 			      struct wpa_authenticator *wpa_auth,
 			      u8 *pmkid, u8 *pmk, size_t *pmk_len);
+void wpa_auth_sm_set_pmksa_epp(struct wpa_state_machine *sm,
+			       struct rsn_pmksa_cache_entry *pmksa);
 int wpa_auth_sta_set_vlan(struct wpa_state_machine *sm,
 			  struct wpa_authenticator *wpa_auth, int vlan_id);
 void wpa_auth_eapol_key_tx_status(struct wpa_authenticator *wpa_auth,
@@ -733,7 +741,7 @@ void wpa_release_link_auth_ref(struct wpa_state_machine *sm, u8 link_id,
 			       bool rejected);
 
 size_t wpa_auth_ml_group_kdes_len(struct wpa_state_machine *sm, u16 req_links);
-u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
+u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos, u8 *end,
 			    u16 req_links);
 void wpa_reset_assoc_sm_info(struct wpa_state_machine *assoc_sm,
 			     struct wpa_authenticator *wpa_auth,

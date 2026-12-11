@@ -15,6 +15,7 @@ logger = logging.getLogger()
 import os
 import hwsim_utils
 
+from utils import *
 from wpasupplicant import WpaSupplicant
 from test_nan_usd import check_nan_usd_capab, split_nan_event
 from test_pasn import check_pasn_capab
@@ -221,6 +222,8 @@ def test_p2p_pairing_password_dev2(dev, apdev):
 
 def test_p2p_pairing_opportunistic(dev, apdev):
     """P2P Pairing with Opportunistic"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
     check_p2p2_capab(dev[0])
     check_p2p2_capab(dev[1])
 
@@ -287,6 +290,8 @@ def test_p2p_pairing_opportunistic(dev, apdev):
 
 def test_p2p_auto_go_and_client_join(dev, apdev):
     """A new client joining a group using P2P Pairing/Opportunistic"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
     check_p2p2_capab(dev[0])
     check_p2p2_capab(dev[1])
 
@@ -358,6 +363,8 @@ def test_p2p_auto_go_and_client_join(dev, apdev):
 
 def test_p2p_pcc_auto_go_and_pcc_client_join(dev, apdev):
     """A PCC client joining a PCC Auto GO using P2P join"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
     check_p2p2_capab(dev[0])
     check_p2p2_capab(dev[1])
 
@@ -430,6 +437,49 @@ def test_p2p_pcc_auto_go_and_pcc_client_join(dev, apdev):
     dev[1].remove_group()
     dev[0].wait_go_ending_session()
     dev[0].dump_monitor()
+
+def test_p2p_r1_auto_go_and_pcc_client_join(dev, apdev):
+    """A PCC client joining an R1 Auto GO using the legacy PSK profile"""
+    check_p2p2_capab(dev[1])
+    set_p2p2_configs(dev[1])
+
+    res = dev[0].global_request("P2P_GROUP_ADD freq=2437")
+    if "FAIL" in res:
+        raise Exception("P2P_GROUP_ADD failed")
+    ev = dev[0].wait_global_event(["P2P-GROUP-STARTED"], timeout=10)
+    if ev is None:
+        raise Exception("Group formation timed out")
+    res = dev[0].group_form_result(ev)
+    dev[0].dump_monitor()
+
+    cli = dev[1]
+    id2 = cli.p2pdev_add_network()
+    cli.p2pdev_set_network_quoted(id2, "ssid", res['ssid'])
+    cli.p2pdev_set_network_quoted(id2, "psk", res['passphrase'])
+    cli.p2pdev_set_network(id2, "bssid", res['go_dev_addr'])
+    cli.p2pdev_set_network(id2, "mode", "0")
+    cli.p2pdev_set_network(id2, "disabled", "2")
+    cmd = "P2P_GROUP_ADD persistent=%d p2p2 p2pmode=2 freq=2437" % id2
+    if "FAIL" in cli.global_request(cmd):
+        raise Exception("P2P_GROUP_ADD join on client failed")
+
+    ev = cli.wait_global_event(["P2P-GROUP-STARTED"], timeout=10)
+    if ev is None:
+        raise Exception("Group formation timed out (client)")
+    dev[0].wait_sta(addr=cli.own_addr(), wait_4way_hs=True)
+
+    key_mgmt = cli.get_status_field("key_mgmt")
+    if key_mgmt != "WPA2-PSK":
+        raise Exception("Unexpected key_mgmt: " + key_mgmt)
+    pmf = cli.get_status_field("pmf")
+    if pmf not in (None, "0"):
+        raise Exception("Unexpected pmf: " + str(pmf))
+
+    hwsim_utils.test_connectivity_p2p(dev[0], cli)
+
+    dev[0].remove_group()
+    cli.wait_go_ending_session()
+    cli.dump_monitor()
 
 def test_p2p_auto_go_and_client_join_sae(dev, apdev):
     """A new client joining a group using P2P Pairing/SAE"""
@@ -687,7 +737,6 @@ def test_p2p_auto_go_pcc_with_two_cli(dev, apdev):
         dev[0].dump_monitor()
         dev[2].set("rsn_overriding", "1")
         dev[2].set("sae_pwe", "2")
-        dev[2].set("sae_groups", "")
         dev[2].connect(ssid=res['ssid'], sae_password=res['passphrase'],
                        proto='WPA2', key_mgmt='SAE', ieee80211w='2',
                        pairwise='GCMP-256 CCMP', group='GCMP-256 CCMP',
@@ -711,6 +760,8 @@ def test_p2p_auto_go_pcc_with_two_cli(dev, apdev):
 
 def test_p2p_auto_go_pcc_with_p2p2_cli(dev, apdev):
     """P2P autonomous GO in PCC mode with P2P2 clients"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
     check_p2p2_capab(dev[0])
     check_p2p2_capab(dev[1])
     set_p2p2_configs(dev[0])
@@ -747,6 +798,8 @@ def test_p2p_auto_go_pcc_with_p2p2_cli(dev, apdev):
 
 def run_p2p_r2_pcc_go_and_pcc_client_join(go, cli):
     """Start a PCC Auto GO and join with a PCC client using SAE"""
+    check_sae_capab(go)
+    check_sae_capab(cli)
     set_p2p2_configs(go)
     set_p2p2_configs(cli)
 
@@ -808,6 +861,8 @@ def test_p2p_r2_pcc_auto_go_and_pcc_client_sae_no_group_iface(dev, apdev):
 
 def test_p2p_bootstrapping_comeback_pairing(dev, apdev):
     """P2P bootstrapping with comeback and pairing"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
     check_p2p2_capab(dev[0])
     check_p2p2_capab(dev[1])
 

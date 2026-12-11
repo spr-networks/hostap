@@ -19,76 +19,6 @@
 #include "ieee802_11.h"
 
 
-static u16 ieee80211_eht_ppet_size(u16 ppe_thres_hdr, const u8 *phy_cap_info)
-{
-	u8 ru;
-	u16 sz = 0;
-
-	if ((phy_cap_info[EHT_PHYCAP_PPE_THRESHOLD_PRESENT_IDX] &
-	     EHT_PHYCAP_PPE_THRESHOLD_PRESENT) == 0)
-		return 0;
-
-	ru = (ppe_thres_hdr &
-	      EHT_PPE_THRES_RU_INDEX_MASK) >> EHT_PPE_THRES_RU_INDEX_SHIFT;
-	while (ru) {
-		if (ru & 0x1)
-			sz++;
-		ru >>= 1;
-	}
-
-	sz = sz * (1 + ((ppe_thres_hdr & EHT_PPE_THRES_NSS_MASK) >>
-			EHT_PPE_THRES_NSS_SHIFT));
-	sz = (sz * 6) + 9;
-	if (sz % 8)
-		sz += 8;
-	sz /= 8;
-
-	return sz;
-}
-
-
-static u8 ieee80211_eht_mcs_set_size(enum hostapd_hw_mode mode, u8 opclass,
-				     const u8 *he_phy_cap,
-				     const u8 *eht_phy_cap)
-{
-	u8 sz = EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-	bool band24, band5, band6;
-	u8 cap_chwidth;
-
-	cap_chwidth = he_phy_cap[HE_PHYCAP_CHANNEL_WIDTH_SET_IDX];
-
-	band24 = mode == HOSTAPD_MODE_IEEE80211B ||
-		mode == HOSTAPD_MODE_IEEE80211G ||
-		mode == NUM_HOSTAPD_MODES;
-	band5 = mode == HOSTAPD_MODE_IEEE80211A ||
-		mode == NUM_HOSTAPD_MODES;
-	band6 = is_6ghz_op_class(opclass);
-
-	if (band24 &&
-	    (cap_chwidth & HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_IN_2G) == 0)
-		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
-
-	if (band5 &&
-	    (cap_chwidth &
-	     (HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)) == 0)
-		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
-
-	if (band5 &&
-	    (cap_chwidth &
-	     (HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)))
-	    sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-
-	if (band6 &&
-	    (eht_phy_cap[EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_IDX] &
-	     EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_MASK))
-		sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-
-	return sz;
-}
-
 
 size_t hostapd_eid_eht_capab_len(struct hostapd_data *hapd,
 				 enum ieee80211_op_mode opmode)
@@ -188,7 +118,7 @@ u8 * hostapd_eid_eht_operation(struct hostapd_data *hapd, u8 *eid)
 	enum oper_chan_width chwidth;
 	size_t elen = 1 + 4;
 	bool eht_oper_info_present;
-	u16 punct_bitmap = hostapd_get_punct_bitmap(hapd);
+	u16 punct_bitmap = hostapd_get_punct_bitmap(hapd, true);
 
 	if (!hapd->iface->current_mode)
 		return eid;
@@ -274,14 +204,14 @@ u8 * hostapd_eid_eht_operation(struct hostapd_data *hapd, u8 *eid)
 
 
 static bool check_valid_eht_mcs_nss(struct hostapd_data *hapd, const u8 *ap_mcs,
-				    const u8 *sta_mcs, u8 mcs_count, u8 map_len)
+				    const u8 *sta_mcs, const u8 *sta_mcs_end,
+				    u8 mcs_count, u8 map_len)
 {
 	unsigned int i, j;
 
 	for (i = 0; i < mcs_count; i++) {
-		ap_mcs += i * 3;
-		sta_mcs += i * 3;
-
+		if (sta_mcs_end - sta_mcs < map_len)
+			return false;
 		for (j = 0; j < map_len; j++) {
 			if (((ap_mcs[j] >> 4) & 0xFF) == 0)
 				continue;
@@ -291,6 +221,8 @@ static bool check_valid_eht_mcs_nss(struct hostapd_data *hapd, const u8 *ap_mcs,
 
 			return true;
 		}
+		ap_mcs += map_len;
+		sta_mcs += map_len;
 	}
 
 	wpa_printf(MSG_DEBUG,
@@ -301,12 +233,14 @@ static bool check_valid_eht_mcs_nss(struct hostapd_data *hapd, const u8 *ap_mcs,
 
 static bool check_valid_eht_mcs(struct hostapd_data *hapd,
 				const u8 *sta_eht_capab,
+				size_t sta_eht_capab_len,
 				enum ieee80211_op_mode opmode)
 {
 	struct hostapd_hw_modes *mode;
 	const struct ieee80211_eht_capabilities *capab;
 	const u8 *ap_mcs, *sta_mcs;
 	u8 mcs_count = 1;
+	const u8 *end;
 
 	mode = hapd->iface->current_mode;
 	if (!mode)
@@ -315,13 +249,16 @@ static bool check_valid_eht_mcs(struct hostapd_data *hapd,
 	ap_mcs = mode->eht_capab[opmode].mcs;
 	capab = (const struct ieee80211_eht_capabilities *) sta_eht_capab;
 	sta_mcs = capab->optional;
+	end = sta_eht_capab + sta_eht_capab_len;
+	if (sta_mcs > end)
+		return false;
 
 	if (ieee80211_eht_mcs_set_size(mode->mode, hapd->iconf->op_class,
 				       mode->he_capab[opmode].phy_cap,
 				       mode->eht_capab[opmode].phy_cap) ==
 	    EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY)
 		return check_valid_eht_mcs_nss(
-			hapd, ap_mcs, sta_mcs, 1,
+			hapd, ap_mcs, sta_mcs, end, 1,
 			EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY);
 
 	switch (hapd->iface->conf->eht_oper_chwidth) {
@@ -336,7 +273,7 @@ static bool check_valid_eht_mcs(struct hostapd_data *hapd,
 		break;
 	}
 
-	return check_valid_eht_mcs_nss(hapd, ap_mcs, sta_mcs, mcs_count,
+	return check_valid_eht_mcs_nss(hapd, ap_mcs, sta_mcs, end, mcs_count,
 				       EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS);
 }
 
@@ -385,7 +322,7 @@ u16 copy_sta_eht_capab(struct hostapd_data *hapd, struct sta_info *sta,
 	    ieee80211_invalid_eht_cap_size(mode, hapd->iconf->op_class,
 					   he_capab, eht_capab,
 					   eht_capab_len) ||
-	    !check_valid_eht_mcs(hapd, eht_capab, opmode) ||
+	    !check_valid_eht_mcs(hapd, eht_capab, eht_capab_len, opmode) ||
 	    !(sta->flags & WLAN_STA_HE)) {
 		sta->flags &= ~WLAN_STA_EHT;
 		os_free(sta->eht_capab);
@@ -1951,7 +1888,7 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 			      struct sta_info *assoc_sta,
 			      struct link_reconf_req_list *req_list)
 {
-	u8 *buf, *orig_pos, *pos;
+	u8 *buf, *orig_pos, *pos, *end;
 	struct ieee80211_mgmt *mgmt;
 	struct link_reconf_req_info *info;
 	struct mld_info mld;
@@ -2029,6 +1966,7 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 			   len);
 		return -1;
 	}
+	end = buf + len;
 
 	mgmt = (struct ieee80211_mgmt *) buf;
 	mgmt->frame_control = IEEE80211_FC(WLAN_FC_TYPE_MGMT,
@@ -2075,7 +2013,11 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 		u8 *kde_pos = pos;
 
 		kde_pos = wpa_auth_ml_group_kdes(assoc_sta->wpa_sm, ++kde_pos,
-						 req_list->links_add_ok);
+						 end, req_list->links_add_ok);
+		if (!kde_pos) {
+			reject_all = true;
+			goto reject_all_req;
+		}
 		*pos = kde_pos - pos - 1;
 		if (kde_len - 1 != *pos) {
 			reject_all = true;

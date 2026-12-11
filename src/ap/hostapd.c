@@ -1498,6 +1498,12 @@ static int hostapd_setup_bss(struct hostapd_data *hapd, bool first,
 	}
 	hapd->started = 1;
 
+#ifdef CONFIG_IEEE80211BN
+	 /* Reserve AIDs 56 to 63 in UHR for Critical Update */
+	if (hostapd_is_uhr_enabled(hapd))
+		hapd->sta_aid[1] |= 0x7F800000;
+#endif /* CONFIG_IEEE80211BN */
+
 	if (!first) {
 		u8 *addr = hapd->own_addr;
 
@@ -3913,7 +3919,8 @@ int hostapd_add_iface(struct hapd_interfaces *interfaces, char *buf)
 	struct hostapd_data *hapd;
 	char *ptr;
 	size_t i, j;
-	const char *conf_file = NULL, *phy_name = NULL;
+	const char *conf_file = NULL;
+	char *phy_name = NULL;
 
 	if (os_strncmp(buf, "bss_config=", 11) == 0) {
 		char *pos;
@@ -4598,7 +4605,8 @@ int hostapd_change_config_freq(struct hostapd_data *hapd,
 			NULL,
 			.eht.cap = mode ? &mode->eht_capab[IEEE80211_MODE_AP] :
 			NULL,
-			.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd),
+			.eht.punct_bitmap =
+				hostapd_get_punct_bitmap(hapd, false),
 		};
 
 		if (hostapd_set_freq_params(old_params, &info))
@@ -5438,14 +5446,14 @@ u8 hostapd_get_active_links(struct hostapd_data *hapd)
 #endif /* CONFIG_IEEE80211BE */
 
 
-u16 hostapd_get_punct_bitmap(struct hostapd_data *hapd)
+u16 hostapd_get_punct_bitmap(struct hostapd_data *hapd, bool include_override)
 {
 	u16 punct_bitmap = 0;
 
 #ifdef CONFIG_IEEE80211BE
 	punct_bitmap = hapd->iconf->punct_bitmap;
 #ifdef CONFIG_TESTING_OPTIONS
-	if (!punct_bitmap)
+	if (include_override && !punct_bitmap)
 		punct_bitmap = hapd->conf->eht_oper_puncturing_override;
 #endif /* CONFIG_TESTING_OPTIONS */
 #endif /* CONFIG_IEEE80211BE */
@@ -5543,7 +5551,7 @@ void hostapd_get_oper_chan_info_of_bss(struct hostapd_data *hapd,
 	 * capable interface for punctured channel and 320 MHz bandwidth cases.
 	 */
 	if (hapd->iconf->ieee80211be && !hostapd_is_eht_enabled(hapd)) {
-		u16 punct_bitmap = hostapd_get_punct_bitmap(hapd);
+		u16 punct_bitmap = hostapd_get_punct_bitmap(hapd, true);
 
 		if (punct_bitmap)
 			punct_update_legacy_bw(punct_bitmap,
@@ -5620,4 +5628,40 @@ u8 hostapd_get_oper_class_of_bss(struct hostapd_data *hapd)
 #endif /* CONFIG_IEEE80211BE */
 
 	return op_class;
+}
+
+
+struct sta_info *
+hostapd_handle_partner_links(struct hostapd_data *hapd,
+			     struct sta_info *sta,
+			     struct hostapd_data **assoc_hapd,
+			     void (*cb)(struct hostapd_data *hapd,
+					struct sta_info *sta, void *ctx),
+			     void *ctx)
+{
+#ifdef CONFIG_IEEE80211BE
+	struct hostapd_data *tmp_hapd, *origin_hapd;
+	struct sta_info *assoc_sta, *tmp_sta;
+
+	assoc_sta = hostapd_ml_get_assoc_sta(hapd, sta, assoc_hapd);
+	if (!assoc_sta)
+		return NULL;
+
+	origin_hapd = *assoc_hapd;
+	for_each_mld_link(tmp_hapd, origin_hapd) {
+		if (tmp_hapd == *assoc_hapd)
+			continue;
+
+		if (!assoc_sta->mld_info.links[tmp_hapd->mld_link_id].valid)
+			continue;
+
+		tmp_sta = ap_get_sta(tmp_hapd, assoc_sta->addr);
+		if (tmp_sta && cb)
+			 cb(tmp_hapd, tmp_sta, ctx);
+	}
+
+	return assoc_sta;
+#else /* CONFIG_IEEE80211BE */
+	return NULL;
+#endif /* CONFIG_IEEE80211BE */
 }

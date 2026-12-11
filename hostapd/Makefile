@@ -1,4 +1,5 @@
 ALL=hostapd hostapd_cli
+OUTPUTS = $(ALL) nt_password_hash hlr_auc_gw sae_pk_gen
 CONFIG_FILE = .config
 
 include ../src/build.rules
@@ -633,7 +634,13 @@ endif
 ifdef CONFIG_PQC
 CONFIG_IEEE8021X_AUTH=y
 CONFIG_PMKSA_PRIVACY=y
+CONFIG_ENC_ASSOC=y
 CFLAGS += -DCONFIG_PQC
+NEED_HMAC_SHA384_KDF=y
+NEED_HMAC_SHA512_KDF=y
+NEED_SHA384=y
+NEED_SHA512=y
+NEED_OPENSSL_3_5=y
 endif
 
 ifdef CONFIG_PMKSA_PRIVACY
@@ -768,6 +775,16 @@ endif
 ifeq ($(CONFIG_TLS), openssl)
 CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
 CONFIG_CRYPTO=openssl
+ifdef NEED_OPENSSL_3_5
+ifneq ($(OPENSSL_PREFIX),)
+CFLAGS += -I$(OPENSSL_PREFIX)/include
+LDFLAGS += -L$(OPENSSL_PREFIX)/lib -Wl,-rpath,$(OPENSSL_PREFIX)/lib
+else
+ifeq ($(shell pkg-config --atleast-version=3.5 openssl 2>/dev/null && echo yes),)
+$(error CONFIG_PQC requires OpenSSL >= 3.5; set OPENSSL_PREFIX or install OpenSSL 3.5)
+endif
+endif
+endif
 ifdef TLS_FUNCS
 OBJS += ../src/crypto/tls_openssl.o
 OBJS += ../src/crypto/tls_openssl_ocsp.o
@@ -1138,12 +1155,15 @@ ifdef NEED_TLS_PRF_SHA384
 OBJS += ../src/crypto/sha384-tlsprf.o
 endif
 ifdef NEED_HMAC_SHA256_KDF
+CFLAGS += -DCONFIG_HMAC_SHA256_KDF
 OBJS += ../src/crypto/sha256-kdf.o
 endif
 ifdef NEED_HMAC_SHA384_KDF
+CFLAGS += -DCONFIG_HMAC_SHA384_KDF
 OBJS += ../src/crypto/sha384-kdf.o
 endif
 ifdef NEED_HMAC_SHA512_KDF
+CFLAGS += -DCONFIG_HMAC_SHA512_KDF
 OBJS += ../src/crypto/sha512-kdf.o
 endif
 ifdef NEED_SHA384
@@ -1361,7 +1381,7 @@ CFLAGS += -DCONFIG_PROCESS_COORDINATION
 OBJS += ../src/common/proc_coord.o
 endif
 
-$(DESTDIR)$(BINDIR)/%: %
+$(DESTDIR)$(BINDIR)/%: $(OBIN)%
 	install -D $(<) $(@)
 
 install: $(addprefix $(DESTDIR)$(BINDIR)/,$(ALL))
@@ -1369,8 +1389,8 @@ install: $(addprefix $(DESTDIR)$(BINDIR)/,$(ALL))
 _OBJS_VAR := OBJS
 include ../src/objs.mk
 
-hostapd: $(OBJS)
-	$(Q)$(CC) $(LDFLAGS) -o hostapd $(OBJS) $(LIBS)
+$(OBIN)hostapd: $(OBJS)
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 	@$(E) "  LD " $@
 
 ifdef CONFIG_WPA_TRACE
@@ -1380,8 +1400,8 @@ endif
 _OBJS_VAR := OBJS_c
 include ../src/objs.mk
 
-hostapd_cli: $(OBJS_c)
-	$(Q)$(CC) $(LDFLAGS) -o hostapd_cli $(OBJS_c) $(LIBS_c)
+$(OBIN)hostapd_cli: $(OBJS_c)
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(OBJS_c) $(LIBS_c)
 	@$(E) "  LD " $@
 
 NOBJS = nt_password_hash.o ../src/crypto/ms_funcs.o $(SHA1OBJS)
@@ -1461,16 +1481,16 @@ include ../src/objs.mk
 _OBJS_VAR := SOBJS
 include ../src/objs.mk
 
-nt_password_hash: $(NOBJS)
-	$(Q)$(CC) $(LDFLAGS) -o nt_password_hash $(NOBJS) $(LIBS_n)
+$(OBIN)nt_password_hash: $(NOBJS)
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(NOBJS) $(LIBS_n)
 	@$(E) "  LD " $@
 
-hlr_auc_gw: $(HOBJS)
-	$(Q)$(CC) $(LDFLAGS) -o hlr_auc_gw $(HOBJS) $(LIBS_h)
+$(OBIN)hlr_auc_gw: $(HOBJS)
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(HOBJS) $(LIBS_h)
 	@$(E) "  LD " $@
 
-sae_pk_gen: $(SOBJS)
-	$(Q)$(CC) $(LDFLAGS) -o sae_pk_gen $(SOBJS) $(LIBS_s)
+$(OBIN)sae_pk_gen: $(SOBJS)
+	$(Q)$(CC) $(LDFLAGS) -o $@ $(SOBJS) $(LIBS_s)
 	@$(E) "  LD " $@
 
 .PHONY: lcov-html

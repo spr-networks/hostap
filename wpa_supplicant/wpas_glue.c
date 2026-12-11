@@ -168,6 +168,23 @@ static int wpa_supplicant_eapol_send(void *ctx, int type, const u8 *buf,
 		return -1;
 	}
 
+#ifdef CONFIG_IEEE80211R
+	if (type == IEEE802_1X_TYPE_EAPOL_START &&
+	    wpa_key_mgmt_ft(wpa_s->key_mgmt) && !wpa_s->new_connection) {
+		/* IEEE Std 802.11-2024, 13.4.2 (FT initial mobility domain
+		 * association in an RSN) requires a new FT initial mobility
+		 * domain association instead of EAPOL-Start after a successful
+		 * initial mobility domain association. Do not reuse a cached
+		 * PMKSA for the new association. */
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"FT: Start a new initial mobility domain association for reauthentication");
+		pmksa_cache_clear_current(wpa_s->wpa);
+		wpa_sm_pmksa_cache_flush(wpa_s->wpa, wpa_s->current_ssid);
+		wpa_supplicant_reconnect(wpa_s);
+		return 0;
+	}
+#endif /* CONFIG_IEEE80211R */
+
 	if (pmksa_cache_get_current(wpa_s->wpa) &&
 	    type == IEEE802_1X_TYPE_EAPOL_START) {
 		/*
@@ -1283,7 +1300,8 @@ static void wpa_supplicant_set_rekey_offload(void *ctx,
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
-	wpa_drv_set_rekey_info(wpa_s, kek, kek_len, kck, kck_len, replay_ctr);
+	wpa_drv_set_rekey_info(wpa_s, kek, kek_len, kck, kck_len, replay_ctr,
+			       wpa_s->key_mgmt);
 }
 
 
@@ -1626,6 +1644,7 @@ void wpa_supplicant_rsn_supp_set_config(struct wpa_supplicant *wpa_s,
 		conf.force_kdk_derivation = wpa_s->conf->force_kdk_derivation;
 #endif /* CONFIG_TESTING_OPTIONS */
 #endif /* CONFIG_PASN */
+		conf.disable_pmksa_caching = ssid->disable_pmksa_caching;
 	}
 	wpa_sm_set_config(wpa_s->wpa, ssid ? &conf : NULL);
 }

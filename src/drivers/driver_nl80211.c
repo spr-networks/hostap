@@ -977,11 +977,11 @@ static enum nl80211_iftype nl80211_get_ifmode(struct i802_bss *bss)
 }
 
 
-static int nl80211_get_macaddr(struct i802_bss *bss)
+int nl80211_get_macaddr(struct i802_bss *bss, u8 *addr)
 {
 	struct nl_msg *msg;
 	struct wiphy_idx_data data = {
-		.macaddr = bss->addr,
+		.macaddr = addr,
 	};
 
 	if (!(msg = nl80211_cmd_msg(bss, 0, NL80211_CMD_GET_INTERFACE)))
@@ -2945,13 +2945,36 @@ static int nl80211_mgmt_subscribe_non_ap(struct i802_bss *bss)
 #endif /* CONFIG_P2P */
 #ifdef CONFIG_NAN_USD
 	/* NAN SDF Public Action */
-	if (nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6, true) < 0) {
+	if (!drv->multicast_registrations ||
+	    nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6, true) < 0) {
 		/* fallback to non-multicast */
 		if (nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6,
 						   false) < 0)
 			ret = -1;
 	}
 #endif /* CONFIG_NAN_USD */
+#ifdef CONFIG_NAN_IDP
+	/*
+	 * Register for protected and unprotected NAFs on the dedicated IDP STA
+	 * interface to receive IDP termination frames.
+	 */
+	if (!drv->multicast_registrations ||
+	    nl80211_register_action_frame2(bss, NAN_NAF_ACTION, 6, true) < 0) {
+		/* fallback to non-multicast */
+		if (nl80211_register_action_frame2(bss, NAN_NAF_ACTION, 6,
+						   false) < 0)
+			ret = -1;
+	}
+	if (!drv->multicast_registrations ||
+	    nl80211_register_action_frame2(bss, NAN_PROTECTED_NAF_ACTION, 6,
+					   true) < 0) {
+		/* fallback to non-multicast */
+		if (nl80211_register_action_frame2(bss,
+						   NAN_PROTECTED_NAF_ACTION, 6,
+						   false) < 0)
+			ret = -1;
+	}
+#endif /* CONFIG_NAN_IDP */
 #ifdef CONFIG_DPP
 	/* DPP Public Action */
 	if (nl80211_register_action_frame(bss,
@@ -3242,6 +3265,9 @@ static void nl80211_mgmt_unsubscribe(struct i802_bss *bss, const char *reason)
 	wpa_printf(MSG_DEBUG, "nl80211: Unsubscribe mgmt frames handle %p "
 		   "(%s)", bss->nl_mgmt, reason);
 	nl80211_destroy_eloop_handle(&bss->nl_mgmt, 0);
+#ifdef CONFIG_NAN
+	bss->drv->nan_beacons_registered = 0;
+#endif /* CONFIG_NAN */
 
 	nl80211_put_wiphy_data_ap(bss);
 }
@@ -3564,7 +3590,7 @@ wpa_driver_nl80211_finish_drv_init(struct i802_bss *bss, const u8 *set_addr,
 	}
 
 	if (!nl80211_is_netdev_iftype(nl80211_get_ifmode(bss)))
-		nl80211_get_macaddr(bss);
+		nl80211_get_macaddr(bss, bss->addr);
 
 	wpa_driver_nl80211_drv_init_rfkill(drv);
 
@@ -6039,21 +6065,28 @@ static int wpa_driver_nl80211_set_ap(void *priv,
 		wpa_printf(MSG_DEBUG, "nl80211: he_spr_ctrl=0x%x",
 			   params->he_spr_ctrl);
 
+		/* The HE OBSS PD offset attributes were added with incorrect
+		 * range 1-20 in cfg80211. 0 is a valid value, but that gets
+		 * rejected. As a workaround, omit these elements when their
+		 * value is 0 since cfg80211 ends up using that as 0. */
 		if (!spr ||
 		    nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_SR_CTRL,
 			       params->he_spr_ctrl) ||
 		    ((params->he_spr_ctrl &
 		      SPATIAL_REUSE_NON_SRG_OFFSET_PRESENT) &&
+		     params->he_spr_non_srg_obss_pd_max_offset &&
 		     nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_NON_SRG_MAX_OFFSET,
 				params->he_spr_non_srg_obss_pd_max_offset)))
 			goto fail;
 
 		if ((params->he_spr_ctrl &
 		     SPATIAL_REUSE_SRG_INFORMATION_PRESENT) &&
-		    (nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET,
-				params->he_spr_srg_obss_pd_min_offset) ||
-		     nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MAX_OFFSET,
-				params->he_spr_srg_obss_pd_max_offset) ||
+		    ((params->he_spr_srg_obss_pd_min_offset &&
+		      nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET,
+				params->he_spr_srg_obss_pd_min_offset)) ||
+		     (params->he_spr_srg_obss_pd_max_offset &&
+		      nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MAX_OFFSET,
+				params->he_spr_srg_obss_pd_max_offset)) ||
 		     nla_put(msg, NL80211_HE_OBSS_PD_ATTR_BSS_COLOR_BITMAP,
 			     sizeof(params->he_spr_bss_color_bitmap),
 			     params->he_spr_bss_color_bitmap) ||
@@ -6472,6 +6505,16 @@ static int wpa_driver_nl80211_sta_add(void *priv,
 				    params->vht_capabilities))
 				goto fail;
 		}
+
+		if (params->he_capab) {
+			wpa_hexdump(MSG_DEBUG, "  * he_capabilities",
+				    (const u8 *) params->he_capab,
+				    params->he_capab_len);
+			if (nla_put(msg, NL80211_ATTR_HE_CAPABILITY,
+				    params->he_capab_len,
+				    params->he_capab))
+				goto fail;
+		}
 	}
 #endif /* CONFIG_NAN */
 
@@ -6517,14 +6560,21 @@ static int wpa_driver_nl80211_sta_add(void *priv,
 	 * This is irrelevant for mesh mode where the station is added to the
 	 * driver as authenticated already, and ASSOCIATED isn't part of the
 	 * nl80211 API.
+	 *
+	 * NAN is also excluded here: cfg80211 requires a NAN station to be
+	 * added with the authenticated or associated flag set in both the set
+	 * and mask fields, so those flags must not be filtered out.
 	 */
 	if (!is_mesh_interface(drv->nlmode)) {
-		if (!FULL_AP_CLIENT_STATE_SUPP(drv->capa.flags)) {
+		if (!FULL_AP_CLIENT_STATE_SUPP(drv->capa.flags) &&
+		    drv->nlmode != NL80211_IFTYPE_NAN &&
+		    drv->nlmode != NL80211_IFTYPE_NAN_DATA) {
 			wpa_printf(MSG_DEBUG,
 				   "nl80211: Ignore ASSOC/AUTH flags since driver doesn't support full AP client state");
 			upd.mask &= ~(BIT(NL80211_STA_FLAG_ASSOCIATED) |
 				      BIT(NL80211_STA_FLAG_AUTHENTICATED));
-		} else if (!params->set &&
+		} else if (FULL_AP_CLIENT_STATE_SUPP(drv->capa.flags) &&
+			   !params->set &&
 			   !(params->flags & WPA_STA_TDLS_PEER)) {
 			if (!(params->flags & WPA_STA_AUTHENTICATED))
 				upd.mask |= BIT(NL80211_STA_FLAG_AUTHENTICATED);
@@ -6869,6 +6919,7 @@ static int nl80211_create_iface_once(struct wpa_driver_nl80211_data *drv,
 			wpa_printf(MSG_ERROR,
 				   "nl80211: Failed to create NAN interface %s: socket in use",
 				   ifname);
+			ret = -EBUSY;
 			goto fail;
 		}
 
@@ -6879,6 +6930,7 @@ static int nl80211_create_iface_once(struct wpa_driver_nl80211_data *drv,
 
 		ret = send_and_recv(drv, drv->global->nl_nan, msg,
 				    handler, arg, NULL, NULL, NULL);
+		msg = NULL;
 		if (ret) {
 			nl_destroy_handles(&drv->global->nl_nan);
 			goto fail;
@@ -6897,9 +6949,9 @@ static int nl80211_create_iface_once(struct wpa_driver_nl80211_data *drv,
 #endif /* CONFIG_NAN */
 	} else {
 		ret = send_and_recv_resp(drv, msg, handler, arg);
+		msg = NULL;
 	}
 
-	msg = NULL;
 	if (ret) {
 	fail:
 		nlmsg_free(msg);
@@ -7948,6 +8000,16 @@ static int nl80211_connect_ext(struct i802_bss *bss,
 	if (nla_put(msg, QCA_WLAN_VENDOR_ATTR_CONNECT_EXT_FEATURES,
 		    sizeof(features), features))
 		goto fail;
+
+	if (params->sec_profiles) {
+		wpa_hexdump(MSG_DEBUG,
+			    "- Security profile negotiation support, enabled profiles",
+			    params->sec_profiles, params->sec_profiles_len);
+		if (nla_put(msg,
+			    QCA_WLAN_VENDOR_ATTR_CONNECT_EXT_SECURITY_PROFILES,
+			    params->sec_profiles_len, params->sec_profiles))
+			goto fail;
+	}
 
 	if (params->bssid_filter && params->bssid_filter_count) {
 		struct nlattr *bssid_list;
@@ -11443,22 +11505,26 @@ static int wpa_driver_nl80211_get_survey(void *priv, unsigned int freq)
 
 static void nl80211_set_rekey_info(void *priv, const u8 *kek, size_t kek_len,
 				   const u8 *kck, size_t kck_len,
-				   const u8 *replay_ctr)
+				   const u8 *replay_ctr, int key_mgmt)
 {
 	struct i802_bss *bss = priv;
 	struct wpa_driver_nl80211_data *drv = bss->drv;
 	struct nlattr *replay_nested;
 	struct nl_msg *msg;
 	int ret;
+	int akm;
 
 	if (!drv->set_rekey_offload)
 		return;
+
+	akm = wpa_akm_to_suite(key_mgmt);
 
 	wpa_printf(MSG_DEBUG, "nl80211: Set rekey offload");
 	if (!(msg = nl80211_bss_msg(bss, 0, NL80211_CMD_SET_REKEY_OFFLOAD)) ||
 	    !(replay_nested = nla_nest_start(msg, NL80211_ATTR_REKEY_DATA)) ||
 	    nla_put(msg, NL80211_REKEY_DATA_KEK, kek_len, kek) ||
 	    (kck_len && nla_put(msg, NL80211_REKEY_DATA_KCK, kck_len, kck)) ||
+	    (akm && nla_put_u32(msg, NL80211_REKEY_DATA_AKM, akm)) ||
 	    nla_put(msg, NL80211_REKEY_DATA_REPLAY_CTR, NL80211_REPLAY_CTR_LEN,
 		    replay_ctr)) {
 		nl80211_nlmsg_clear(msg);
@@ -14220,6 +14286,50 @@ fail:
 }
 
 
+static int nl80211_set_twt_concurrency(void *priv, int enable)
+{
+	struct i802_bss *bss = priv;
+	struct wpa_driver_nl80211_data *drv = bss->drv;
+	struct nl_msg *msg;
+	struct nlattr *params;
+	int ret;
+
+	wpa_printf(MSG_DEBUG, "nl80211: Set TWT concurrency=%d", enable);
+
+	if (!drv->set_wifi_conf_vendor_cmd_avail)
+		return -1;
+
+	msg = nl80211_bss_msg(bss, 0, NL80211_CMD_VENDOR);
+	if (!msg)
+		return -1;
+
+	if (nla_put_u32(msg, NL80211_ATTR_VENDOR_ID, OUI_QCA) ||
+	    nla_put_u32(msg, NL80211_ATTR_VENDOR_SUBCMD,
+			QCA_NL80211_VENDOR_SUBCMD_SET_WIFI_CONFIGURATION))
+		goto fail;
+
+	params = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA);
+	if (!params ||
+	    nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_CONFIG_TWT_CONCURRENCY_ENABLE,
+		       enable) ||
+	    nla_put_u8(msg, QCA_WLAN_VENDOR_ATTR_CONFIG_ALLOW_BTWT_ID0, 1))
+		goto fail;
+	nla_nest_end(msg, params);
+
+	ret = send_and_recv_cmd(drv, msg);
+	if (ret)
+		wpa_printf(MSG_ERROR,
+			   "nl80211: Set TWT concurrency failed: ret=%d (%s)",
+			   ret, strerror(-ret));
+
+	return ret;
+
+fail:
+	nlmsg_free(msg);
+	return -1;
+}
+
+
 #ifdef CONFIG_MBO
 
 static enum mbo_transition_reject_reason
@@ -14552,6 +14662,9 @@ fail:
 	return -1;
 }
 
+#endif /* CONFIG_PASN */
+
+#if defined(CONFIG_PASN) || defined(CONFIG_IEEE8021X_AUTH)
 
 static u32 wpa_ltf_keyseed_len_to_sha_type(size_t len)
 {
@@ -14652,7 +14765,7 @@ fail:
 	return -1;
 }
 
-#endif /* CONFIG_PASN */
+#endif /* CONFIG_PASN || CONFIG_IEEE8021X_AUTH */
 
 #ifdef CONFIG_NAN_USD
 
@@ -15138,12 +15251,15 @@ static int nl80211_write_to_file(const char *name, unsigned int val)
 static int nl80211_configure_data_frame_filters(void *priv, u32 filter_flags)
 {
 	struct i802_bss *bss = priv;
+	struct wpa_driver_nl80211_data *drv = bss->drv;
 	char path[128];
 	int ret;
 
-	/* P2P/NAN-Device has no netdev that can (or should) be configured here
+	/* P2P/NAN-Device has no netdev that can (or should) be configured here.
+	 * Use the cached nlmode instead of NL80211_CMD_GET_INTERFACE to reduce
+	 * caller time.
 	 */
-	if (!nl80211_is_netdev_iftype(nl80211_get_ifmode(bss)))
+	if (!nl80211_is_netdev_iftype(drv->nlmode))
 		return 0;
 
 	wpa_printf(MSG_DEBUG, "nl80211: Data frame filter flags=0x%x",
@@ -15838,6 +15954,37 @@ wpa_driver_get_multi_hw_info(void *priv, unsigned int *num_multi_hws)
 
 #ifdef CONFIG_NAN
 
+static int nl80211_nan_register_beacons(struct i802_bss *bss)
+{
+	u16 type = (WLAN_FC_TYPE_MGMT << 2) | (WLAN_FC_STYPE_BEACON << 4);
+	struct nl_sock *handle;
+
+	if (bss->drv->nan_beacons_registered)
+		return 0;
+
+	if (!(bss->drv->capa.nan_capa.drv_flags &
+	      WPA_DRIVER_FLAGS_NAN_SUPPORT_USERSPACE_DE))
+		return 0;
+
+	if (!bss->nl_mgmt) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: No mgmt frames handle for NAN beacons");
+		return -1;
+	}
+
+	handle = (void *) (((intptr_t) bss->nl_mgmt) ^ ELOOP_SOCKET_INVALID);
+
+	if (nl80211_register_frame(bss, handle, type, NULL, 0, false)) {
+		wpa_printf(MSG_INFO,
+			   "nl80211: Failed to subscribe to NAN beacons");
+		return -1;
+	}
+
+	bss->drv->nan_beacons_registered = 1;
+	return 0;
+}
+
+
 static int nl80211_nan_config(struct i802_bss *bss,
 			      struct wpa_driver_nl80211_data *drv,
 			      const struct nan_cluster_config *params,
@@ -15846,6 +15993,7 @@ static int nl80211_nan_config(struct i802_bss *bss,
 	struct nl_msg *msg;
 	struct nlattr *conf, *bands_conf, *band;
 	u32 bands = 0;
+	int ret;
 
 	if (params->dual_band > 1)
 		return -EINVAL;
@@ -15859,6 +16007,21 @@ static int nl80211_nan_config(struct i802_bss *bss,
 		} else {
 			wpa_printf(MSG_DEBUG,
 				   "nl80211: Driver doesn't support NAN dual band operation");
+			return -EINVAL;
+		}
+	}
+
+	if (params->instant_comm) {
+		if (!(drv->capa.nan_capa.drv_flags &
+		      WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM)) {
+			wpa_printf(MSG_INFO,
+				   "nl80211: Driver doesn't support NAN instant communication");
+			return -EINVAL;
+		}
+
+		if (!params->discovery_beacon_interval) {
+			wpa_printf(MSG_INFO,
+				   "nl80211: NAN instant communication requires a discovery beacon interval");
 			return -EINVAL;
 		}
 	}
@@ -15906,6 +16069,10 @@ static int nl80211_nan_config(struct i802_bss *bss,
 	if (params->discovery_beacon_interval &&
 	    nla_put_u8(msg, NL80211_NAN_CONF_DISCOVERY_BEACON_INTERVAL,
 		       params->discovery_beacon_interval))
+		goto fail;
+
+	if (params->instant_comm &&
+	    nla_put_flag(msg, NL80211_NAN_CONF_INSTANT_COMM))
 		goto fail;
 
 	bands_conf = nla_nest_start(msg, NL80211_NAN_CONF_BAND_CONFIGS);
@@ -15967,7 +16134,33 @@ static int nl80211_nan_config(struct i802_bss *bss,
 
 	nla_nest_end(msg, conf);
 
-	return send_and_recv_resp(drv, msg, NULL, NULL);
+	ret = send_and_recv_resp(drv, msg, NULL, NULL);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Beacon frames are needed to support service discovery when Instant
+	 * Communication is enabled.
+	 */
+	if (params->instant_comm && nl80211_nan_register_beacons(bss) < 0) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: Failed to register NAN beacons");
+
+		/*
+		 * If this is the first time the kernel is configured, stop NAN.
+		 * Otherwise, the NAN operation would continue with Instant
+		 * communication enabled, but an error would be reported to the
+		 * caller.
+		 */
+		if (!drv->nan_started) {
+			drv->nan_started = 1;
+			nl80211_nan_stop(bss);
+		}
+
+		return -1;
+	}
+
+	return 0;
 fail:
 	nlmsg_free(msg);
 	return -1;
@@ -16023,16 +16216,17 @@ static void wpa_driver_nl80211_nan_stop(void *priv)
 }
 
 
+/* @set_avail_attrs: also encode the availability-specific attributes */
 static int
 wpa_driver_nl80211_nan_set_channel(struct wpa_driver_nl80211_data *drv,
 				   struct nan_schedule_channel *chan,
-				   struct nl_msg *msg)
+				   struct nl_msg *msg, bool set_avail_attrs)
 {
 	struct nlattr *chan_attr;
 	enum nl80211_chan_width cw;
 
 	chan_attr = nla_nest_start(msg, NL80211_ATTR_NAN_CHANNEL);
-	if (!chan)
+	if (!chan_attr)
 		return -ENOBUFS;
 
 	if (nl80211_bw_to_nl(chan->bandwidth, &cw, chan->center_freq2))
@@ -16041,15 +16235,21 @@ wpa_driver_nl80211_nan_set_channel(struct wpa_driver_nl80211_data *drv,
 	if (nla_put_u32(msg, NL80211_ATTR_WIPHY_FREQ, chan->freq) ||
 	    nla_put_u32(msg, NL80211_ATTR_CENTER_FREQ1, chan->center_freq1) ||
 	    nla_put_u32(msg, NL80211_ATTR_CENTER_FREQ2, chan->center_freq2) ||
-	    nla_put_u32(msg, NL80211_ATTR_CHANNEL_WIDTH, cw) ||
-	    nla_put(msg, NL80211_ATTR_NAN_CHANNEL_ENTRY,
-		    sizeof(chan->chan_entry), chan->chan_entry)) {
+	    nla_put_u32(msg, NL80211_ATTR_CHANNEL_WIDTH, cw)) {
 		wpa_printf(MSG_INFO,
 			   "nl80211: NAN: Failed to put channel attributes");
 		return -EINVAL;
 	}
 
-	if (chan->rx_nss &&
+	if (set_avail_attrs &&
+	    nla_put(msg, NL80211_ATTR_NAN_CHANNEL_ENTRY,
+		    sizeof(chan->chan_entry), chan->chan_entry)) {
+		wpa_printf(MSG_INFO,
+			   "nl80211: NAN: Failed to put channel entry");
+		return -EINVAL;
+	}
+
+	if (set_avail_attrs && chan->rx_nss &&
 	    nla_put_u8(msg, NL80211_ATTR_NAN_RX_NSS, chan->rx_nss)) {
 		wpa_printf(MSG_INFO,
 			   "nl80211: NAN: Failed to put RX NSS attribute");
@@ -16114,7 +16314,7 @@ wpa_driver_nl80211_nan_set_schedule(struct wpa_driver_nl80211_data *drv,
 		int ret;
 
 		ret = wpa_driver_nl80211_nan_set_channel(
-			drv, &sched->channels[i], msg);
+			drv, &sched->channels[i], msg, true);
 		if (ret)
 			return ret;
 
@@ -16179,6 +16379,54 @@ wpa_driver_nl80211_nan_config_schedule(void *priv, u8 map_id,
 fail:
 	nlmsg_free(msg);
 	return -ENOBUFS;
+}
+
+
+static int
+wpa_driver_nl80211_nan_set_non_evac_channels(void *priv,
+					     struct nan_schedule_config *conf)
+{
+	struct i802_bss *bss = priv;
+	struct wpa_driver_nl80211_data *drv = bss->drv;
+	struct nl_msg *msg;
+	size_t i;
+	int ret;
+
+	if (drv->nlmode != NL80211_IFTYPE_NAN || !drv->nan_started)
+		return -EOPNOTSUPP;
+
+	if (!conf)
+		return -EINVAL;
+
+	msg = nl80211_cmd_msg(bss, 0, NL80211_CMD_NAN_SET_NON_EVAC_CHANNELS);
+	if (!msg) {
+		wpa_printf(MSG_INFO,
+			   "nl80211: Failed to alloc NAN non-evac channels command");
+		return -ENOMEM;
+	}
+
+	/* An empty list clears the previous set of non-evacuable channels */
+	for (i = 0; i < conf->num_channels; i++) {
+		if (!conf->channels[i].no_evacuate)
+			continue;
+
+		ret = wpa_driver_nl80211_nan_set_channel(
+			drv, &conf->channels[i], msg, false);
+		if (ret)
+			goto fail;
+	}
+
+	ret = send_and_recv_cmd(bss->drv, msg);
+	if (ret)
+		wpa_printf(MSG_INFO,
+			   "nl80211: Failed to send NAN non-evac channels command: %d",
+			   ret);
+
+	return ret;
+
+fail:
+	nlmsg_free(msg);
+	return ret;
 }
 
 
@@ -16271,7 +16519,7 @@ wpa_driver_nl80211_nan_config_peer_schedule(
 	for (chan_idx = 0; chan_idx < n_channels; chan_idx++) {
 		ret = wpa_driver_nl80211_nan_set_channel(drv,
 							 channels[chan_idx],
-							 msg);
+							 msg, true);
 		if (ret)
 			goto fail;
 	}
@@ -16413,6 +16661,7 @@ failed_stop:
 	nl80211_set_pr_dev(pd_bss, 0);
 failed:
 	nl80211_del_non_netdev(pd_bss);
+	nl80211_destroy_bss(pd_bss);
 	os_free(pd_bss);
 	return -1;
 }
@@ -16425,20 +16674,29 @@ static void nl80211_pd_stop(void *priv)
 {
 	struct i802_bss *bss = priv;
 	struct wpa_driver_nl80211_data *drv = bss->drv;
+	struct i802_bss *pd_bss = drv->pd_bss;
 
-	if (!drv->pd_bss)
+	if (!pd_bss)
 		return;
 
 	wpa_printf(MSG_DEBUG,
 		   "nl80211: Stopping PD wdev wdev_id=0x%llx addr=" MACSTR,
-		   (unsigned long long) drv->pd_bss->wdev_id,
-		   MAC2STR(drv->pd_bss->addr));
+		   (unsigned long long) pd_bss->wdev_id,
+		   MAC2STR(pd_bss->addr));
 
-	nl80211_set_pr_dev(drv->pd_bss, 0);
-	nl80211_destroy_bss(drv->pd_bss);
-	nl80211_del_non_netdev(drv->pd_bss);
-	os_free(drv->pd_bss);
+	/*
+	 * Detach the PD BSS from the driver first so that no event or command
+	 * routing path (nl80211_get_event_bss(), send_mlme(), set_key(),
+	 * start_peer_measurement()) can pick it up while it is being torn
+	 * down.
+	 */
 	drv->pd_bss = NULL;
+
+	nl80211_mgmt_unsubscribe(pd_bss, "PD wdev stop");
+	nl80211_set_pr_dev(pd_bss, 0);
+	nl80211_del_non_netdev(pd_bss);
+	nl80211_destroy_bss(pd_bss);
+	os_free(pd_bss);
 }
 
 
@@ -16923,6 +17181,9 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
 	.p2p_lo_stop = nl80211_p2p_lo_stop,
 	.set_default_scan_ies = nl80211_set_default_scan_ies,
 	.set_tdls_mode = nl80211_set_tdls_mode,
+#ifdef CONFIG_DRIVER_NL80211_QCA
+	.set_twt_concurrency = nl80211_set_twt_concurrency,
+#endif /* CONFIG_DRIVER_NL80211_QCA */
 #ifdef CONFIG_MBO
 	.ignore_assoc_disallow = nl80211_ignore_assoc_disallow,
 #endif /* CONFIG_MBO */
@@ -16930,8 +17191,10 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
 	.add_sta_node = nl80211_add_sta_node,
 #ifdef CONFIG_PASN
 	.send_pasn_resp = nl80211_send_pasn_resp,
-	.set_secure_ranging_ctx = nl80211_set_secure_ranging_ctx,
 #endif /* CONFIG_PASN */
+#if defined(CONFIG_PASN) || defined(CONFIG_IEEE8021X_AUTH)
+	.set_secure_ranging_ctx = nl80211_set_secure_ranging_ctx,
+#endif /* CONFIG_PASN || CONFIG_IEEE8021X_AUTH */
 #ifdef CONFIG_NAN_USD
 	.nan_flush = nl80211_nan_flush,
 	.nan_publish = nl80211_nan_publish,
@@ -16974,6 +17237,8 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
 	.nan_change_config = wpa_driver_nl80211_nan_change_config,
 	.nan_config_schedule = wpa_driver_nl80211_nan_config_schedule,
 	.nan_config_peer_schedule = wpa_driver_nl80211_nan_config_peer_schedule,
+	.nan_set_non_evac_channels =
+	wpa_driver_nl80211_nan_set_non_evac_channels,
 #endif /* CONFIG_NAN */
 #ifdef CONFIG_PR
 	.pd_start = nl80211_pd_start,

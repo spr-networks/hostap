@@ -1859,6 +1859,8 @@ struct wpa_config {
 	/* If set, corrupt the MIC in the 3rd Authentication frame of PASN */
 	int pasn_corrupt_mic;
 
+	/* If set, use uncompressed format for ECDH public key in PASN */
+	int pasn_ecdh_uncompressed;
 #endif /* CONFIG_TESTING_OPTIONS */
 #endif /* CONFIG_PASN*/
 
@@ -2020,6 +2022,8 @@ int wpa_config_process_global(struct wpa_config *config, char *pos, int line,
 int wpa_config_get_num_global_field_names(void);
 
 const char * wpa_config_get_global_field_name(unsigned int i, int *no_var);
+
+bool wpa_config_sensitive_global_param(const char *s);
 
 /* Prototypes for backend specific functions from the selected config_*.c */
 

@@ -47,6 +47,9 @@ struct nan_discovery_result {
 	const char *psi_vendor_name;
 	const char *psi_model_name;
 	const char *psi_pairing_name;
+	u16 peer_max_ssi_len;
+	const u8 *raw_buf;
+	size_t raw_buf_len;
 };
 
 struct nan_callbacks {
@@ -86,8 +89,21 @@ struct nan_callbacks {
 			       bool is_unicast, bool *has_zero_rsid);
 	struct dl_list * (*get_nik_list)(void *ctx, u8 tag_type);
 
+	/**
+	 * resolve_pntag - Resolve a Pairing NAN Tag of a paired peer
+	 * @ctx: Callback context
+	 * @peer_addr: NMI address the tag was derived with
+	 * @nonce: Nonce from the IRSA
+	 * @tag: Received NAN Tag
+	 * @pik: Buffer for the matching Pairwise Identity Key
+	 * Returns: true if a cached PIK produced @tag
+	 */
+	bool (*resolve_pntag)(void *ctx, const u8 *peer_addr, const u8 *nonce,
+			      const u8 *tag, u8 *pik);
+
 	int (*irsa_get_nonce_tag_tlv)(void *ctx, u8 *irsa_nonce,
-				      u8 **irsa_tag_tlv, u16 *irsa_tag_tlv_len);
+				      u8 **irsa_tag_tlv, u16 *irsa_tag_tlv_len,
+				      bool is_publisher);
 
 	void (*process_p2p_usd_elems)(void *ctx, const u8 *buf,
 				      u16 buf_len, const u8 *peer_addr,
@@ -99,12 +115,15 @@ struct nan_callbacks {
 	void (*add_extra_attrs)(void *ctx, struct wpabuf *buf);
 	bool (*is_peer_paired)(void *ctx, const u8 *addr);
 	void (*transmit_req_status)(void *ctx, u32 cookie, bool ack);
+	void (*update_awake_dw_interval)(void *ctx, u8 awake_dw_int);
+	void (*cancel_tx)(void *ctx, int handle);
 };
 
 extern const u8 nan_network_id[ETH_ALEN];
 extern const u8 p2p_network_id[ETH_ALEN];
 
 bool nan_de_is_nan_network_id(const u8 *addr);
+bool nan_de_is_nan_cluster_id(const u8 *addr);
 bool nan_de_is_p2p_network_id(const u8 *addr);
 const u8 * nan_de_get_attr(const u8 *buf, size_t len, enum nan_attr_id id,
 			   unsigned int skip);
@@ -125,7 +144,10 @@ void nan_de_tx_wait_ended(struct nan_de *de);
 bool nan_de_rx_sdf(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 		   unsigned int freq, const u8 *buf, size_t len, int rssi,
 		   const u8 *orig_addr);
+void nan_de_rx_beacon(struct nan_de *de, const u8 *peer_addr,
+		      const u8 *cluster_id, const u8 *elems, size_t elems_len);
 const u8 * nan_de_get_service_id(struct nan_de *de, int id);
+struct wpabuf * nan_de_get_service_id_attrs(struct nan_de *de);
 
 struct nan_publish_params {
 	/* configuration_parameters */
@@ -167,6 +189,9 @@ struct nan_publish_params {
 
 	/* Synchronized discovery */
 	bool sync;
+
+	/* USD service willing to discover a synchronized peer */
+	bool discover_sync;
 
 	/*
 	 * Null-terminated string containing the hex-encoded
@@ -225,6 +250,15 @@ struct nan_publish_params {
 	bool data_path;
 
 	bool security_required;
+
+	/* Awake DW Interval: 1, 2, 4, 8, or 16 (0 = every DW) */
+	u8 awake_dw_int;
+
+	/*
+	 * Carry SSI in the SDEA Service Info field (with WFA OUI and Service
+	 * Protocol Type) even when it fits in the SDA Service Info field.
+	 */
+	bool ssi_in_sdea;
 };
 
 /* Returns -1 on failure or >0 publish_id */
@@ -265,6 +299,9 @@ struct nan_subscribe_params {
 
 	/* Synchronized discovery */
 	bool sync;
+
+	/* USD service willing to discover a synchronized peer */
+	bool discover_sync;
 
 	/*
 	 * Null-terminated string containing the hex-encoded
@@ -330,6 +367,15 @@ struct nan_subscribe_params {
 	 * and received for the service
 	 */
 	bool gtk_required;
+
+	/* Awake DW Interval: 1, 2, 4, 8, or 16 (0 = every DW) */
+	u8 awake_dw_int;
+
+	/*
+	 * Carry SSI in the SDEA Service Info field (with WFA OUI and Service
+	 * Protocol Type) even when it fits in the SDA Service Info field.
+	 */
+	bool ssi_in_sdea;
 };
 
 /* Returns -1 on failure or >0 subscribe_id */

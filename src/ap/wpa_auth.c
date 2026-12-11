@@ -2029,8 +2029,10 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
 				wpa_auth_logger(wpa_auth, NULL, LOGGER_DEBUG,
 						"skip new GTK rekey - already in process");
 			else
-				wpa_rekey_gtk(wpa_get_primary_auth(wpa_auth),
-					      NULL);
+				eloop_register_timeout(
+					0, 0, wpa_rekey_gtk,
+					wpa_get_primary_auth(wpa_auth),
+					NULL);
 		}
 	} else {
 		/* Do not allow the same key replay counter to be reused. */
@@ -3070,7 +3072,8 @@ SM_STATE(WPA_PTK, PTKSTART)
 				  wpa_auth_get_aa(sm),
 				  wpa_auth_get_spa(sm),
 				  &pmkid[2 + RSN_SELECTOR_LEN],
-				  sm->wpa_key_mgmt);
+				  sm->wpa_key_mgmt,
+				  RSN_HASH_NOT_SPECIFIED);
 			wpa_hexdump(MSG_DEBUG,
 				    "RSN: Message 1/4 PMKID derived from PMK",
 				    &pmkid[2 + RSN_SELECTOR_LEN], PMKID_LEN);
@@ -4177,8 +4180,7 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 	/* Verify RSN Selection element for RSN overriding */
 	if ((wpa_auth->conf.rsn_override_key_mgmt ||
 	     wpa_auth->conf.rsn_override_key_mgmt_2) &&
-	    ((rsn_is_snonce_cookie(sm->SNonce) && !kde.rsn_selection) ||
-	     (!rsn_is_snonce_cookie(sm->SNonce) && kde.rsn_selection) ||
+	    ((!rsn_is_snonce_cookie(sm->SNonce) && kde.rsn_selection) ||
 	     (sm->rsn_selection && !kde.rsn_selection) ||
 	     (!sm->rsn_selection && kde.rsn_selection) ||
 	     (sm->rsn_selection && kde.rsn_selection &&
@@ -4593,7 +4595,7 @@ size_t wpa_auth_ml_group_kdes_len(struct wpa_state_machine *sm, u16 req_links)
 }
 
 
-u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
+u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos, u8 *end,
 			    u16 req_links)
 {
 	struct wpa_auth_ml_key_info ml_key_info;
@@ -4638,6 +4640,13 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 				ml_key_info.links[i].gtk,
 				ml_key_info.links[i].gtk_len);
 
+		if (2 + RSN_SELECTOR_LEN + 1 + 6 +
+		    ml_key_info.links[i].gtk_len > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO GTK");
+			return NULL;
+		}
+
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 1 + 6 +
 			ml_key_info.links[i].gtk_len;
@@ -4673,6 +4682,14 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 		wpa_hexdump_key(MSG_DEBUG, "RSN: MLO IGTK",
 				ml_key_info.links[i].igtk,
 				ml_key_info.links[i].igtk_len);
+
+		if ((long int) (2 + RSN_SELECTOR_LEN + 2 + 1 +
+				sizeof(ml_key_info.links[i].ipn) +
+				ml_key_info.links[i].igtk_len) > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO IGTK");
+			return NULL;
+		}
 
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 2 + 1 +
@@ -4717,6 +4734,14 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 		wpa_hexdump_key(MSG_DEBUG, "RSN: MLO BIGTK",
 				ml_key_info.links[i].bigtk,
 				ml_key_info.links[i].igtk_len);
+
+		if ((long int) (2 + RSN_SELECTOR_LEN + 2 + 1 +
+				sizeof(ml_key_info.links[i].bipn) +
+				ml_key_info.links[i].igtk_len) > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO BIGTK");
+			return NULL;
+		}
 
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 2 + 1 +
@@ -4815,7 +4840,7 @@ static size_t wpa_auth_ml_kdes_len(struct wpa_state_machine *sm)
 }
 
 
-static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos)
+static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos, u8 *end)
 {
 #ifdef CONFIG_IEEE80211BE
 	u8 link_id;
@@ -4938,7 +4963,7 @@ static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos)
 	wpa_printf(MSG_DEBUG,
 		   "RSN: MLO Link KDEs and RSN Override Link KDEs len = %td",
 		   pos - start);
-	pos = wpa_auth_ml_group_kdes(sm, pos, KDE_ALL_LINKS);
+	pos = wpa_auth_ml_group_kdes(sm, pos, end, KDE_ALL_LINKS);
 #endif /* CONFIG_IEEE80211BE */
 
 	return pos;
@@ -5387,7 +5412,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
 	}
 #endif /* CONFIG_DPP2 */
 
-	pos = wpa_auth_ml_kdes(sm, pos);
+	pos = wpa_auth_ml_kdes(sm, pos, kde + kde_len);
 	if (!pos) {
 		wpa_printf(MSG_ERROR, "RSN: Failed to add MLO KDEs");
 		goto done;
@@ -5827,7 +5852,12 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
 				return;
 
 			kde = pos = kde_buf;
-			pos = wpa_auth_ml_group_kdes(sm, pos, KDE_ALL_LINKS);
+			pos = wpa_auth_ml_group_kdes(sm, pos, kde_buf + kde_len,
+						     KDE_ALL_LINKS);
+			if (!pos) {
+				os_free(kde_buf);
+				return;
+			}
 			kde_len = pos - kde_buf;
 		}
 #endif /* CONFIG_IEEE80211BE */
@@ -6876,9 +6906,13 @@ int wpa_auth_pmksa_add(struct wpa_state_machine *sm, const u8 *pmk,
 		       unsigned int pmk_len,
 		       int session_timeout, struct eapol_state_machine *eapol)
 {
+	struct rsn_pmksa_cache *pmksa;
+
 	if (!sm || sm->wpa != WPA_VERSION_WPA2 ||
 	    sm->wpa_auth->conf.disable_pmksa_caching)
 		return -1;
+
+	pmksa = sm->wpa_auth->pmksa;
 
 #ifdef CONFIG_IEEE80211R_AP
 	if (pmk_len >= 2 * PMK_LEN && wpa_key_mgmt_ft(sm->wpa_key_mgmt) &&
@@ -6897,11 +6931,16 @@ int wpa_auth_pmksa_add(struct wpa_state_machine *sm, const u8 *pmk,
 	}
 
 	wpa_hexdump_key(MSG_DEBUG, "RSN: Cache PMK", pmk, pmk_len);
-	if (pmksa_cache_auth_add(sm->wpa_auth->pmksa, pmk, pmk_len, NULL,
+#ifdef CONFIG_IEEE80211BE
+	if (sm->wpa_auth->is_ml && sm->mld_assoc_link_id >= 0)
+		pmksa = sm->wpa_auth->ml_pmksa;
+#endif /* CONFIG_IEEE80211BE */
+	if (pmksa_cache_auth_add(pmksa, pmk, pmk_len, NULL,
 				 sm->PTK.kck, sm->PTK.kck_len,
 				 wpa_auth_get_aa(sm),
 				 wpa_auth_get_spa(sm), session_timeout,
-				 eapol, sm->wpa_key_mgmt))
+				 eapol, sm->wpa_key_mgmt,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 
 	return -1;
@@ -6921,7 +6960,8 @@ int wpa_auth_pmksa_add_preauth(struct wpa_authenticator *wpa_auth,
 				 NULL, 0,
 				 wpa_auth->addr,
 				 sta_addr, session_timeout, eapol,
-				 WPA_KEY_MGMT_IEEE8021X))
+				 WPA_KEY_MGMT_IEEE8021X,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 
 	return -1;
@@ -6951,7 +6991,8 @@ int wpa_auth_pmksa_add_sae(struct wpa_authenticator *wpa_auth, const u8 *addr,
 #endif /* CONFIG_IEEE80211BE */
 
 	entry = pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0,
-				     aa, addr, 0, NULL, akmp);
+				     aa, addr, 0, NULL, akmp,
+				     RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return -1;
 
@@ -6961,6 +7002,78 @@ int wpa_auth_pmksa_add_sae(struct wpa_authenticator *wpa_auth, const u8 *addr,
 #endif /* CONFIG_IEEE80211BE */
 
 	return 0;
+}
+
+
+/**
+ * wpa_auth_pmksa_add_pmkid_only - Add a PMKSA that is matched by PMKID only
+ * @wpa_auth: Pointer to WPA authenticator data from wpa_init()
+ * @addr: Address to store the entry under until a Supplicant uses it
+ * @pmk: PMK
+ * @pmk_len: Length of @pmk
+ * @pmkid: PMKID
+ * @akmp: WPA_KEY_MGMT_* of the PMKSA
+ * Returns: 0 on success, -1 on failure
+ *
+ * This is for a PMKSA that is established before the address that the
+ * Supplicant uses for association is known. The lookup with the Supplicant
+ * address is tried first; if it fails, this entry can be matched by its PMKID
+ * alone and it is then bound to the address of the associating Supplicant.
+ */
+int wpa_auth_pmksa_add_pmkid_only(struct wpa_authenticator *wpa_auth,
+				  const u8 *addr, const u8 *pmk,
+				  size_t pmk_len, const u8 *pmkid, int akmp)
+{
+	struct rsn_pmksa_cache_entry *entry;
+
+	if (wpa_auth->conf.disable_pmksa_caching)
+		return -1;
+
+	wpa_hexdump(MSG_DEBUG, "RSN: Cache PMKSA for PMKID only lookup - PMKID",
+		    pmkid, PMKID_LEN);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: Cache PMK (for PMKID only lookup)",
+			pmk, pmk_len);
+	entry = pmksa_cache_auth_add(wpa_auth->pmksa, pmk, pmk_len, pmkid,
+				     NULL, 0, wpa_auth->addr, addr, 0, NULL,
+				     akmp, RSN_HASH_NOT_SPECIFIED);
+	if (!entry)
+		return -1;
+
+	entry->pmkid_only = true;
+
+	return 0;
+}
+
+
+/**
+ * wpa_auth_pmksa_remove_pmkid - Remove a PMKSA cache entry by PMKID
+ * @wpa_auth: Pointer to WPA authenticator data from wpa_init()
+ * @pmkid: PMKID of the entry to remove
+ *
+ * Used by NAN IDP teardown, where the PMKSA entry may be keyed by the peer NMI
+ * before association or by its IDP interface address after the PMKID-only
+ * match.
+ */
+void wpa_auth_pmksa_remove_pmkid(struct wpa_authenticator *wpa_auth,
+				 const u8 *pmkid)
+{
+	struct rsn_pmksa_cache_entry *entry;
+
+	if (!wpa_auth || !pmkid)
+		return;
+
+	entry = wpa_auth->pmksa ?
+		pmksa_cache_auth_get(wpa_auth->pmksa, NULL, pmkid) : NULL;
+	if (entry)
+		pmksa_cache_free_entry(wpa_auth->pmksa, entry);
+
+#ifdef CONFIG_IEEE80211BE
+	if (wpa_auth->ml_pmksa) {
+		entry = pmksa_cache_auth_get(wpa_auth->ml_pmksa, NULL, pmkid);
+		if (entry)
+			pmksa_cache_free_entry(wpa_auth->ml_pmksa, entry);
+	}
+#endif /* CONFIG_IEEE80211BE */
 }
 
 
@@ -6993,7 +7106,8 @@ int wpa_auth_pmksa_add2(struct wpa_authenticator *wpa_auth, const u8 *addr,
 	}
 #endif /* CONFIG_IEEE80211BE */
 	entry = pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0, aa,
-				     addr, session_timeout, NULL, akmp);
+				     addr, session_timeout, NULL, akmp,
+				     RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return -1;
 
@@ -7012,7 +7126,14 @@ void wpa_auth_pmksa_remove(struct wpa_authenticator *wpa_auth,
 {
 	struct rsn_pmksa_cache_entry *pmksa;
 
-	if (!wpa_auth || !wpa_auth->pmksa)
+	if (!wpa_auth)
+		return;
+
+#ifdef CONFIG_IEEE80211R_AP
+	wpa_ft_pmk_cache_remove(wpa_auth->ft_pmk_cache, sta_addr);
+#endif /* CONFIG_IEEE80211R_AP */
+
+	if (!wpa_auth->pmksa)
 		return;
 
 	pmksa = pmksa_cache_auth_get(wpa_auth->pmksa, sta_addr, NULL);
@@ -7099,7 +7220,8 @@ wpa_auth_pmksa_create_entry(const u8 *aa, const u8 *spa, const u8 *pmk,
 	struct os_reltime now;
 
 	entry = pmksa_cache_auth_create_entry(pmk, pmk_len, pmkid, NULL, 0, aa,
-					      spa, 0, NULL, akmp);
+					      spa, 0, NULL, akmp,
+					      RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return NULL;
 
@@ -7186,6 +7308,16 @@ void wpa_auth_pmksa_set_to_sm(struct rsn_pmksa_cache_entry *pmksa,
 	*pmk_len = pmksa->pmk_len;
 	os_memcpy(pmkid, pmksa->pmkid, PMKID_LEN);
 	os_memcpy(wpa_auth->dot11RSNAPMKIDUsed, pmksa->pmkid, PMKID_LEN);
+}
+
+
+void wpa_auth_sm_set_pmksa_epp(struct wpa_state_machine *sm,
+			       struct rsn_pmksa_cache_entry *pmksa)
+{
+	if (sm) {
+		sm->pmksa = pmksa;
+		sm->epp = 1;
+	}
 }
 
 
@@ -7508,7 +7640,16 @@ int wpa_auth_get_ip_addr(struct wpa_state_machine *sm, u8 *addr)
 int wpa_auth_radius_das_disconnect_pmksa(struct wpa_authenticator *wpa_auth,
 					 struct radius_das_attrs *attr)
 {
-	return pmksa_cache_auth_radius_das_disconnect(wpa_auth->pmksa, attr);
+	bool found = false;
+
+#ifdef CONFIG_IEEE80211R_AP
+	if (wpa_ft_pmk_cache_radius_das_disconnect(wpa_auth->ft_pmk_cache,
+						   attr))
+		found = true;
+#endif /* CONFIG_IEEE80211R_AP */
+	if (pmksa_cache_auth_radius_das_disconnect(wpa_auth->pmksa, attr) == 0)
+		found = true;
+	return found ? 0 : -1;
 }
 
 
@@ -8185,7 +8326,7 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	u8 rsc[WPA_KEY_RSC_LEN] = {0}, *gtk;
 	struct wpa_group *gsm = sm->group;
 	u8 hdr[2];
-	u8 *kde, *buf, *start = eid, *end = eid + max_len;
+	u8 *kde, *buf, *end = eid + max_len;
 	const u8 *ptr;
 	size_t slice_len;
 	size_t buflen = 1024;
@@ -8195,13 +8336,18 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	/* TODO: Make sure there is sufficient length for the element */
 	buf = os_malloc(buflen);
 	if (!buf)
-		return eid;
+		return NULL;
 
 	ptr = buf;
 	kde = buf;
 	if (is_ml) {
 #ifdef CONFIG_IEEE80211BE
-		kde = wpa_auth_ml_group_kdes(sm, kde, KDE_ALL_LINKS);
+		kde = wpa_auth_ml_group_kdes(sm, kde, buf + buflen,
+					     KDE_ALL_LINKS);
+		if (!kde) {
+			eid = NULL;
+			goto out;
+		}
 		kde_len = kde - buf;
 #endif /* CONFIG_IEEE80211BE */
 	} else {
@@ -8278,7 +8424,7 @@ out:
 not_room:
 	wpa_printf(MSG_ERROR,
 		   "Not enough room for writing Key Delivery element");
-	eid = start;
+	eid = NULL;
 	goto out;
 }
 

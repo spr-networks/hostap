@@ -11,8 +11,30 @@
 #include "common/ieee802_11_defs.h"
 #include "common/ieee802_11_common.h"
 #include "common/nan_de.h"
+#include "crypto/crypto.h"
 #include "pasn/pasn_common.h"
 #include "nan/nan_i.h"
+
+
+/* IRSA with the PNTag of the NPKID (Wi-Fi Aware spec R5, section 7.6.5.1) */
+static void nan_pairing_add_pntag_irsa(struct wpabuf *buf, const u8 *npkid,
+				       size_t start)
+{
+	const size_t len = 1 + NAN_NIRA_NONCE_LEN + 2 + NAN_NIRA_TAG_LEN;
+
+	if (wpabuf_tailroom(buf) < NAN_ATTR_HDR_LEN + len ||
+	    wpabuf_len(buf) - start + NAN_ATTR_HDR_LEN + len > 255)
+		return;
+
+	wpabuf_put_u8(buf, NAN_ATTR_IRSA);
+	wpabuf_put_le16(buf, len);
+	wpabuf_put_u8(buf, NAN_IRSA_CIPHER_VER_SIPHASH_2_4);
+	wpabuf_put_data(buf, npkid, NAN_NIRA_NONCE_LEN);
+	wpabuf_put_u8(buf, NAN_TAG_TYPE_PN);
+	wpabuf_put_u8(buf, 1);
+	wpabuf_put_data(buf, &npkid[NAN_NIRA_NONCE_LEN], NAN_NIRA_TAG_LEN);
+}
+
 
 static void nan_pairing_prepare_pasn_elems(struct nan_data *nan_data,
 					   struct nan_peer *peer,
@@ -25,6 +47,303 @@ static int nan_pairing_pasn_initialize(struct nan_data *nan_data,
 static int nan_pairing_prepare_data_element(void *ctx, const u8 *peer_addr);
 static int nan_pairing_parse_data_element(void *ctx, const u8 *data,
 					  size_t len);
+
+
+/* PKBST identity confirmation applies to pairing setup using SAE */
+static bool nan_pairing_pkbst_setup(struct nan_peer *peer)
+{
+	return peer->bootstrap.pkbst_mode != NAN_PKBST_MODE_NONE &&
+		!(peer->pairing.flags & NAN_PAIRING_FLAG_NPK_VERIFICATION) &&
+		peer->pairing.pasn && peer->pairing.pasn->sae.tmp;
+}
+
+
+/**
+ * nan_pairing_is_pkr_usable - Check whether a PKR may be used
+ * @pkr: NAN Pairing Key Record
+ * Returns: true if the record is valid and has not expired
+ */
+bool nan_pairing_is_pkr_usable(const struct nan_pkr *pkr)
+{
+	struct os_reltime now;
+
+	if (!pkr || !pkr->valid ||
+	    (pkr->op_ctrl & NAN_PKR_OP_CTRL_REVOKED) ||
+	    !pkr->valid_duration)
+		return false;
+
+	if (!os_reltime_initialized(&pkr->created_at) ||
+	    os_get_reltime(&now) < 0)
+		return false;
+
+	return !os_reltime_expired(&now, &pkr->created_at,
+				   (os_time_t) pkr->valid_duration * 60);
+}
+
+
+/**
+ * nan_pkr_encode - Encode and sign a Public Key Record
+ * @buf: Buffer to append the record to
+ * @pkr: Record to encode
+ * @isk: Individual Secret Key associated with @pkr->ipk
+ * Returns: 0 on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5, Table 34: Length | Version | Record Control | Cipher
+ * Version | IPK | IIK | Valid Duration | [Number of GIKs | List of GIKs] |
+ * Record Signature, big-endian. The signature covers the fields after Length
+ * and is mandatory, so a record is never emitted without it. The ISK is
+ * passed separately so that record structures never hold secret keys.
+ */
+int nan_pkr_encode(struct wpabuf *buf, const struct nan_pkr *pkr, const u8 *isk)
+{
+	struct wpabuf *data, *sig = NULL;
+	size_t len;
+	int ret = -1;
+
+	if (!buf || !pkr || !pkr->valid || !isk ||
+	    pkr->num_giks > NAN_MAX_GIKS)
+		return -1;
+
+	data = wpabuf_alloc(1 + 3 + 1 + NAN_IPK_LEN + NAN_IIK_LEN + 4 + 2 +
+			    pkr->num_giks * NAN_GIK_LEN);
+	if (!data)
+		return -1;
+	wpabuf_put_u8(data, NAN_PKR_VERSION);
+	wpabuf_put_u8(data, pkr->num_giks ? NAN_PKR_CONF_GIKS : 0);
+	wpabuf_put_be16(data, pkr->op_ctrl);
+	wpabuf_put_u8(data, NAN_PKR_CIPHER_VERSION_0);
+	wpabuf_put_data(data, pkr->ipk, NAN_IPK_LEN);
+	wpabuf_put_data(data, pkr->iik, NAN_IIK_LEN);
+	wpabuf_put_be32(data, pkr->valid_duration);
+	if (pkr->num_giks) {
+		wpabuf_put_be16(data, pkr->num_giks);
+		wpabuf_put_data(data, pkr->giks, pkr->num_giks * NAN_GIK_LEN);
+	}
+
+	sig = nan_crypto_sign_pkr(isk, wpabuf_head(data), wpabuf_len(data));
+	if (!sig)
+		goto out;
+
+	len = wpabuf_len(data) + wpabuf_len(sig);
+	if (len > 0xffff || wpabuf_tailroom(buf) < 2 + len) {
+		wpa_printf(MSG_DEBUG, "NAN: No room for PKR (len=%zu)", len);
+		goto out;
+	}
+
+	wpabuf_put_be16(buf, len);
+	wpabuf_put_buf(buf, data);
+	wpabuf_put_buf(buf, sig);
+	ret = 0;
+out:
+	wpabuf_free(sig);
+	wpabuf_free(data);
+	return ret;
+}
+
+
+/**
+ * nan_pkr_parse - Parse and verify a received Public Key Record
+ * @data: Record, starting with its Length field
+ * @len: Number of octets available at @data
+ * @pkr: Buffer for the parsed record; modified only on success
+ * Returns: Number of octets consumed on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5, Table 34 and Table 35. The optional fields are present
+ * as indicated by the Record Configuration bits. The Record Signature is
+ * mandatory and is verified with the IPK carried in the record.
+ */
+int nan_pkr_parse(const u8 *data, size_t len, struct nan_pkr *pkr)
+{
+	struct nan_pkr tmp;
+	const u8 *pos, *end, *signed_start;
+	u8 conf;
+	u16 num_giks, ds_len;
+	size_t rec_len, skip;
+
+	if (!data || !pkr || len < 2)
+		return -1;
+	rec_len = WPA_GET_BE16(data);
+	if (rec_len > len - 2) {
+		wpa_printf(MSG_DEBUG, "NAN: Truncated PKR (%zu > %zu)",
+			   rec_len, len - 2);
+		return -1;
+	}
+
+	os_memset(&tmp, 0, sizeof(tmp));
+	pos = data + 2;
+	signed_start = pos;
+	end = pos + rec_len;
+
+	if (end - pos < 1 + 3 + 1 + NAN_IPK_LEN + NAN_IIK_LEN + 4) {
+		wpa_printf(MSG_DEBUG, "NAN: PKR too short (%zu)", rec_len);
+		return -1;
+	}
+	if (pos[0] != NAN_PKR_VERSION || pos[4] != NAN_PKR_CIPHER_VERSION_0) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Unsupported PKR version %u / cipher version %u",
+			   pos[0], pos[4]);
+		return -1;
+	}
+	pos++;
+	conf = *pos++;
+	tmp.op_ctrl = WPA_GET_BE16(pos);
+	pos += 2 + 1;
+	os_memcpy(tmp.ipk, pos, NAN_IPK_LEN);
+	pos += NAN_IPK_LEN;
+	os_memcpy(tmp.iik, pos, NAN_IIK_LEN);
+	pos += NAN_IIK_LEN;
+	tmp.valid_duration = WPA_GET_BE32(pos);
+	pos += 4;
+
+	/* Valid After/Before are skipped; validity is taken from Valid
+	 * Duration, which starts when the record is received.
+	 */
+	skip = 0;
+	if (conf & NAN_PKR_CONF_VALID_AFTER)
+		skip += 8;
+	if (conf & NAN_PKR_CONF_VALID_BEFORE)
+		skip += 8;
+	if ((size_t) (end - pos) < skip)
+		goto truncated;
+	pos += skip;
+
+	if (conf & NAN_PKR_CONF_GIKS) {
+		if (end - pos < 2)
+			goto truncated;
+		num_giks = WPA_GET_BE16(pos);
+		pos += 2;
+		if (end - pos < num_giks * NAN_GIK_LEN)
+			goto truncated;
+		/*
+		 * The number of GIKs is not limited by the spec. Retain up to
+		 * NAN_MAX_GIKS and skip the rest; the signature still covers
+		 * the whole list.
+		 */
+		tmp.num_giks = num_giks > NAN_MAX_GIKS ? NAN_MAX_GIKS :
+			num_giks;
+		if (num_giks > NAN_MAX_GIKS)
+			wpa_printf(MSG_DEBUG,
+				   "NAN: PKR has %u GIKs; retaining first %u",
+				   num_giks, NAN_MAX_GIKS);
+		os_memcpy(tmp.giks, pos, tmp.num_giks * NAN_GIK_LEN);
+		pos += num_giks * NAN_GIK_LEN;
+	}
+
+	if (conf & NAN_PKR_CONF_DS_INFO) {
+		if (end - pos < 2)
+			goto truncated;
+		ds_len = WPA_GET_BE16(pos);
+		pos += 2;
+		if (end - pos < ds_len)
+			goto truncated;
+		pos += ds_len;
+	}
+
+	/* The remainder is the mandatory Record Signature */
+	if (pos == end)
+		goto truncated;
+
+	if (nan_crypto_verify_pkr_signature(tmp.ipk,
+					    signed_start, pos - signed_start,
+					    pos, end - pos) < 0) {
+		wpa_printf(MSG_DEBUG, "NAN: PKR Record Signature invalid");
+		return -1;
+	}
+
+	tmp.valid = true;
+	os_get_reltime(&tmp.created_at);
+	*pkr = tmp;
+	return 2 + rec_len;
+
+truncated:
+	wpa_printf(MSG_DEBUG, "NAN: Truncated PKR or missing Record Signature");
+	return -1;
+}
+
+
+/**
+ * nan_pkra_encode - Encode the body of a Public Key Record attribute
+ * @buf: Buffer to append Number of PKRs and List of PKRs to
+ * @pkrs: Records to encode
+ * @isks: Individual Secret Key for each entry in @pkrs
+ * @num_pkrs: Number of records (1-255)
+ * Returns: 0 on success, -1 on failure; @buf is not modified on failure
+ *
+ * Wi-Fi Aware spec R5, Table 155. The attribute header is added by the caller.
+ */
+int nan_pkra_encode(struct wpabuf *buf, const struct nan_pkr *pkrs[],
+		    const u8 *isks[], unsigned int num_pkrs)
+{
+	size_t start;
+	unsigned int i;
+
+	if (!buf || !pkrs || !isks || !num_pkrs || num_pkrs > 255 ||
+	    !wpabuf_tailroom(buf))
+		return -1;
+
+	start = wpabuf_len(buf);
+	wpabuf_put_u8(buf, num_pkrs);
+	for (i = 0; i < num_pkrs; i++) {
+		if (nan_pkr_encode(buf, pkrs[i], isks[i]) < 0) {
+			buf->used = start;
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+
+/**
+ * nan_pkra_parse - Parse the body of a Public Key Record attribute
+ * @data: Attribute body, starting with Number of PKRs
+ * @len: Length of @data
+ * @cb: Called for each record that parses and verifies successfully;
+ *	a negative return value stops parsing
+ * @ctx: Context for @cb
+ * Returns: Number of records passed to @cb, or -1 on malformed input
+ *
+ * Wi-Fi Aware spec R5, Table 155. Records are parsed in place. A record that
+ * fails verification is skipped, but a record whose Length exceeds the
+ * attribute ends parsing, since the following records cannot be located.
+ */
+int nan_pkra_parse(const u8 *data, size_t len,
+		   int (*cb)(void *ctx, const struct nan_pkr *pkr),
+		   void *ctx)
+{
+	struct nan_pkr pkr;
+	const u8 *pos, *end;
+	unsigned int i, num_pkrs;
+	int count = 0, res;
+	size_t rec_len;
+
+	if (!data || !cb || len < 1)
+		return -1;
+
+	num_pkrs = data[0];
+	pos = data + 1;
+	end = data + len;
+	for (i = 0; i < num_pkrs; i++) {
+		if (end - pos < 2 ||
+		    end - pos - 2 < WPA_GET_BE16(pos)) {
+			wpa_printf(MSG_DEBUG, "NAN: PKRA %u truncated", i);
+			return -1;
+		}
+		rec_len = 2 + WPA_GET_BE16(pos);
+		res = nan_pkr_parse(pos, rec_len, &pkr);
+		pos += rec_len;
+		if (res < 0) {
+			wpa_printf(MSG_DEBUG, "NAN: Skip invalid PKRA %u", i);
+			continue;
+		}
+		count++;
+		if (cb(ctx, &pkr) < 0)
+			break;
+	}
+
+	return count;
+}
+
 
 /**
  * nan_nira_get_tag_nonce - Generate NIRA nonce and compute NIRA tag
@@ -91,11 +410,20 @@ int nan_pairing_add_attrs(struct nan_data *nan, struct wpabuf *buf)
 }
 
 
+static void nan_pairing_clear_nd_pmk(struct nan_peer *peer)
+{
+	forced_memzero(peer->pairing.nd_pmk, PMK_LEN);
+	peer->pairing.nd_pmk_valid = false;
+}
+
+
 void nan_pairing_deinit_peer(struct nan_data *nan_data, struct nan_peer *peer,
 			     bool remove_nm_tk)
 {
 	wpabuf_free(peer->pairing.pending_auth1);
 	peer->pairing.pending_auth1 = NULL;
+	wpabuf_free(peer->pairing.peer_key_auth);
+	peer->pairing.peer_key_auth = NULL;
 
 	os_free(peer->pairing.psi_locale);
 	peer->pairing.psi_locale = NULL;
@@ -116,8 +444,10 @@ void nan_pairing_deinit_peer(struct nan_data *nan_data, struct nan_peer *peer,
 	    nan_data->cfg->install_nm_tk)
 		nan_data->cfg->install_nm_tk(nan_data->cfg->cb_ctx,
 					     peer->nmi_addr, 0, NULL, 0);
-	if (remove_nm_tk)
+	if (remove_nm_tk) {
 		peer->pairing.nm_tk_installed = false;
+		nan_pairing_clear_nd_pmk(peer);
+	}
 
 	if (!peer->pairing.pasn)
 		return;
@@ -190,7 +520,7 @@ int nan_pairing_abort(struct nan_data *nan_data, const u8 *peer_addr)
 			   wpabuf_len(extra_ies));
 	wpabuf_free(extra_ies);
 
-	nan_configure_peer_schedule(nan_data, peer, &nan_data->sched);
+	nan_configure_peer_schedule(nan_data, peer, &nan_data->sched, false);
 
 	ret = handle_auth_pasn_resp(peer->pairing.pasn, nan_data->cfg->nmi_addr,
 				    peer_addr, NULL,
@@ -248,14 +578,14 @@ static bool nan_pairing_is_supported(struct nan_data *nan_data,
 
 
 static int nan_pairing_set_password(struct pasn_data *pasn,
-				    const char *passphrase)
+				    const u8 *password, size_t password_len)
 {
 #ifdef CONFIG_SAE
 	struct sae_pt *pt;
 
 	pt = sae_derive_pt(pasn->pasn_groups, (const u8 *) NAN_PASN_SSID,
-			   os_strlen(NAN_PASN_SSID), (const u8 *) passphrase,
-			   os_strlen(passphrase), NULL, 0);
+			   os_strlen(NAN_PASN_SSID), password, password_len,
+			   NULL, 0);
 	if (pasn_set_pt(pasn, pt) < 0) {
 		wpa_printf(MSG_INFO, "NAN: Pairing: Failed to set SAE pt");
 		sae_deinit_pt(pt);
@@ -266,6 +596,51 @@ static int nan_pairing_set_password(struct pasn_data *pasn,
 #else  /* CONFIG_SAE */
 	return -1;
 #endif /* CONFIG_SAE */
+}
+
+
+/*
+ * Wi-Fi Aware spec R5, section 7.6.8 and Table 35: with PKBST, the SAE password
+ * is derived from the publisher's (Pairing Responder's) IPK and, in mutual
+ * PKBST, also the subscriber's (Pairing Initiator's) IPK.
+ *
+ * Returns 1 if the password was derived, 0 if PKBST is not used with the peer,
+ * or -1 if PKBST was negotiated but the records needed for it are not
+ * available. There is no fallback to a configured password in that case.
+ */
+static int nan_pairing_pkbst_password(struct nan_data *nan,
+				      struct nan_peer *peer,
+				      enum nan_pairing_role self_role,
+				      u8 *password)
+{
+	bool responder = self_role == NAN_PAIRING_ROLE_RESPONDER;
+	bool mutual = peer->bootstrap.pkbst_mode == NAN_PKBST_MODE_MUTUAL;
+	const struct nan_pkr *pub, *sub;
+	const u8 *init_nmi, *resp_nmi;
+
+	if (peer->bootstrap.pkbst_mode == NAN_PKBST_MODE_NONE)
+		return 0;
+
+	pub = responder ? &nan->self_pkr : &peer->peer_pkr;
+	sub = responder ? &peer->peer_pkr : &nan->self_pkr;
+	if (!nan_pairing_is_pkr_usable(pub) ||
+	    (mutual && !nan_pairing_is_pkr_usable(sub))) {
+		wpa_printf(MSG_INFO,
+			   "NAN: Pairing: PKBST records not available");
+		return -1;
+	}
+
+	init_nmi = responder ? peer->nmi_addr : nan->cfg->nmi_addr;
+	resp_nmi = responder ? nan->cfg->nmi_addr : peer->nmi_addr;
+	if (nan_crypto_derive_pkbst_password(pub->ipk,
+					     mutual ? sub->ipk : NULL,
+					     init_nmi, resp_nmi,
+					     password) < 0)
+		return -1;
+
+	wpa_printf(MSG_DEBUG, "NAN: Pairing: Using %s PKBST password",
+		   mutual ? "mutual" : "one-way");
+	return 1;
 }
 
 
@@ -334,6 +709,31 @@ static int nan_pairing_send_cb(void *ctx, const u8 *data, size_t data_len,
 }
 
 
+/*
+ * Wi-Fi Aware spec R5, section 7.6.5.1: with NPK/PIK caching, the PMKID of the
+ * pairing verification is Nonce || PNTag, where the PNTag is derived from the
+ * PIK cached with the peer and the local NMI address, as in the IRSA of the
+ * same frame (Table 25).
+ */
+static int nan_pairing_pik_npkid(struct nan_data *nan,
+				 const struct nan_pik_cache_entry *pik,
+				 u8 *npkid)
+{
+	struct wpabuf *tag;
+
+	if (os_get_random(npkid, NAN_NIRA_NONCE_LEN) < 0)
+		return -1;
+	tag = nan_crypto_derive_irsa_tag(pik->pik, NAN_PIK_LEN,
+					 nan->cfg->nmi_addr, npkid);
+	if (!tag)
+		return -1;
+	os_memcpy(&npkid[NAN_NIRA_NONCE_LEN], wpabuf_head(tag),
+		  NAN_NIRA_TAG_LEN);
+	wpabuf_free(tag);
+	return 0;
+}
+
+
 /**
  * nan_pasn_verification_init - Initialize PASN data for pairing verification
  * @nan_data: Pointer to NAN data structure containing configuration
@@ -348,25 +748,38 @@ static int nan_pasn_verification_init(struct nan_data *nan_data,
 				      struct nan_peer *peer)
 {
 	struct nan_pairing_peer_data *pairing_data;
-	const struct wpabuf *npk;
+	const struct nan_pik_cache_entry *pik;
+	const struct wpabuf *npk = NULL;
+	const u8 *npk_data;
+	size_t npk_len;
 	int akmp;
 	u8 npkid[NAN_NIRA_NONCE_LEN + NAN_NIRA_TAG_LEN];
 
 	pairing_data = &peer->pairing;
+	pik = nan_pik_cache_get(nan_data->pik_cache, peer->nmi_addr);
 
-	if (!pairing_data->nonce_tag_valid) {
+	if (!pairing_data->nonce_tag_valid && !pik) {
 		wpa_printf(MSG_DEBUG,
-			   "NAN: Pairing: NIK ID not available for verification");
+			   "NAN: Pairing: No identity available for verification");
 		return -1;
 	}
 
-	npk = nan_data->cfg->get_npk_akmp(nan_data->cfg->cb_ctx, peer->nmi_addr,
-					  pairing_data->nonce,
-					  pairing_data->tag, &akmp);
-	if (!npk) {
-		wpa_printf(MSG_DEBUG,
-			   "NAN: Pairing: Failed to get NPK AKMP for verification");
-		return -1;
+	if (pik) {
+		npk_data = pik->npk;
+		npk_len = pik->npk_len;
+		akmp = pik->akmp;
+	} else {
+		npk = nan_data->cfg->get_npk_akmp(nan_data->cfg->cb_ctx,
+						  peer->nmi_addr,
+						  pairing_data->nonce,
+						  pairing_data->tag, &akmp);
+		if (!npk) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Pairing: Failed to get NPK AKMP for verification");
+			return -1;
+		}
+		npk_data = wpabuf_head_u8(npk);
+		npk_len = wpabuf_len(npk);
 	}
 
 	pasn_set_akmp(pairing_data->pasn, akmp);
@@ -375,23 +788,26 @@ static int nan_pasn_verification_init(struct nan_data *nan_data,
 		pasn_initiator_pmksa_cache_add(nan_data->initiator_pmksa,
 					       nan_data->cfg->nmi_addr,
 					       peer->nmi_addr,
-					       wpabuf_head_u8(npk),
-					       wpabuf_len(npk), NULL, akmp);
+					       npk_data, npk_len, NULL, akmp);
 	else
 		pasn_responder_pmksa_cache_add(nan_data->responder_pmksa,
 					       nan_data->cfg->nmi_addr,
 					       peer->nmi_addr,
-					       wpabuf_head_u8(npk),
-					       wpabuf_len(npk), NULL, akmp);
+					       npk_data, npk_len, NULL, akmp);
 
 	/*
 	 * According to Wi-Fi Aware Specification v4.0, section 7.6.5, pairing
 	 * verification uses NPKID constructed from NIRA nonce and tag. The same
 	 * nonce and tag should be used in the NIRA added to PASN first and
-	 * second frames.
+	 * second frames. With NPK/PIK caching the NAN Tag is a PNTag derived
+	 * from the cached PIK and the IRSA carries it instead (Wi-Fi Aware spec
+	 * R5, section 7.6.5.1).
 	 */
-	if (nan_nira_get_tag_nonce(nan_data->cfg, npkid,
-				   &npkid[NAN_NIRA_NONCE_LEN]) < 0) {
+	if (pik) {
+		if (nan_pairing_pik_npkid(nan_data, pik, npkid) < 0)
+			return -1;
+	} else if (nan_nira_get_tag_nonce(nan_data->cfg, npkid,
+					  &npkid[NAN_NIRA_NONCE_LEN]) < 0) {
 		wpa_printf(MSG_DEBUG, "NAN: Failed to get NIRA tag and nonce");
 		return -1;
 	}
@@ -409,12 +825,83 @@ static int nan_pasn_verification_init(struct nan_data *nan_data,
 
 static int nan_validate_custom_pmkid(void *ctx, const u8 *addr, const u8 *pmkid)
 {
+	struct nan_data *nan = ctx;
+	const struct nan_pik_cache_entry *pik;
+	struct wpabuf *tag;
+	int ret;
+
 	/*
-	 * In NAN pairing, custom PMKID is constructed from NIRA nonce and tag.
-	 * Matching the tag to a known NIK is done during NIRA validation so
-	 * here we just accept any PMKID.
+	 * With NPK/PIK caching the NAN Tag in the PMKID is a PNTag derived
+	 * from the PIK cached with the peer and the peer's NMI address, so it
+	 * is verified here. Otherwise, the custom PMKID is constructed from a
+	 * NIRA nonce and tag, which are matched to a known NIK during NIRA
+	 * validation, and any PMKID is accepted.
 	 */
-	return 0;
+	pik = nan_pik_cache_get(nan->pik_cache, addr);
+	if (!pik)
+		return 0;
+
+	tag = nan_crypto_derive_irsa_tag(pik->pik, NAN_PIK_LEN, addr, pmkid);
+	if (!tag)
+		return -1;
+	ret = os_memcmp_const(wpabuf_head(tag), &pmkid[NAN_NIRA_NONCE_LEN],
+			      NAN_NIRA_TAG_LEN) == 0 ? 0 : -1;
+	wpabuf_free(tag);
+	wpa_printf(MSG_DEBUG, "NAN: Pairing: PNTag in PMKID %s",
+		   ret ? "did not match the cached PIK" : "verified");
+	return ret;
+}
+
+
+/* Verify the peer's FKCE KeyAuth, signed with the ISK of its record */
+static int nan_pairing_verify_fkce(struct nan_data *nan, struct nan_peer *peer,
+				   const struct wpabuf *key_auth)
+{
+	bool responder =
+		peer->pairing.self_pairing_role == NAN_PAIRING_ROLE_RESPONDER;
+	struct wpabuf *input;
+	int ret = -1;
+
+	if (!key_auth) {
+		wpa_printf(MSG_INFO, "NAN: Pairing: PKBST FKCE missing");
+		return -1;
+	}
+
+	input = nan_crypto_build_fkce_input(&peer->pairing.pasn->sae,
+					    peer->peer_pkr.ipk,
+					    responder ? peer->nmi_addr :
+					    nan->cfg->nmi_addr,
+					    responder ? nan->cfg->nmi_addr :
+					    peer->nmi_addr,
+					    responder);
+	if (input) {
+		ret = nan_crypto_verify_fkce(peer->peer_pkr.ipk, input,
+					     wpabuf_head(key_auth),
+					     wpabuf_len(key_auth));
+		wpabuf_free(input);
+	}
+	wpa_printf(MSG_DEBUG, "NAN: Pairing: PKBST FKCE %s",
+		   ret ? "invalid" : "verified");
+	return ret;
+}
+
+
+/* PASN callback: verify the responder's identity before auth 3 is sent */
+static int nan_pairing_verify_auth2(void *ctx, const u8 *peer_addr)
+{
+	struct nan_data *nan = ctx;
+	struct nan_peer *peer = nan_get_peer(nan, peer_addr);
+	int ret;
+
+	if (!peer || !peer->pairing.pasn)
+		return -1;
+	if (!nan_pairing_pkbst_setup(peer))
+		return 0;
+
+	ret = nan_pairing_verify_fkce(nan, peer, peer->pairing.peer_key_auth);
+	wpabuf_free(peer->pairing.peer_key_auth);
+	peer->pairing.peer_key_auth = NULL;
+	return ret;
 }
 
 
@@ -485,14 +972,28 @@ static int nan_pairing_pasn_initialize(struct nan_data *nan_data,
 	pasn->pasn_groups[0] = pasn->group;
 
 	if (auth_mode == NAN_PASN_AUTH_MODE_SAE) {
+		u8 pkbst_pw[NAN_PKBST_PASSWORD_LEN];
+		int res;
+
 		pasn_set_akmp(pasn, WPA_KEY_MGMT_SAE);
-		if (!password) {
+		res = nan_pairing_pkbst_password(nan_data, peer, self_role,
+						 pkbst_pw);
+		if (res < 0)
+			goto fail;
+		if (res > 0) {
+			res = nan_pairing_set_password(pasn, pkbst_pw,
+						       sizeof(pkbst_pw));
+			forced_memzero(pkbst_pw, sizeof(pkbst_pw));
+		} else if (password) {
+			res = nan_pairing_set_password(pasn,
+						       (const u8 *) password,
+						       os_strlen(password));
+		} else {
 			wpa_printf(MSG_INFO,
 				   "NAN: Pairing: Password not available");
 			goto fail;
 		}
-
-		if (nan_pairing_set_password(pasn, password) < 0) {
+		if (res < 0) {
 			wpa_printf(MSG_INFO,
 				   "NAN: Pairing: Failed to set password");
 			goto fail;
@@ -551,6 +1052,7 @@ static int nan_pairing_pasn_initialize(struct nan_data *nan_data,
 	 * install the NM-TK before M2 transmission.
 	 */
 	pasn->prepare_data_element = nan_pairing_prepare_data_element;
+	pasn->verify_auth2 = nan_pairing_verify_auth2;
 
 	/* Register encrypted data callbacks to embed and parse the NIK
 	 * in PASN Authentication frames when the peer is not in a NAN cluster.
@@ -567,6 +1069,170 @@ fail:
 	pasn_data_deinit(pasn);
 	pairing->pasn = NULL;
 	return -1;
+}
+
+
+/**
+ * nan_peer_set_nira - Store the NIRA nonce and tag received from a peer
+ * @nan: NAN module context from nan_init()
+ * @addr: NMI of the peer
+ * @nonce: NIRA nonce (NAN_NIRA_NONCE_LEN octets)
+ * @tag: NIRA tag (NAN_NIRA_TAG_LEN octets)
+ * Returns: 0 if the NIRA was stored, 1 if a NIRA is already known for the
+ *	peer, -1 if the peer is not known
+ *
+ * A NIRA that is already known for the peer is not replaced.
+ */
+int nan_peer_set_nira(struct nan_data *nan, const u8 *addr, const u8 *nonce,
+		      const u8 *tag)
+{
+	struct nan_peer *peer;
+
+	peer = nan_get_peer(nan, addr);
+	if (!peer)
+		return -1;
+	if (peer->pairing.nonce_tag_valid)
+		return 1;
+
+	os_memcpy(peer->pairing.nonce, nonce, NAN_NIRA_NONCE_LEN);
+	os_memcpy(peer->pairing.tag, tag, NAN_NIRA_TAG_LEN);
+	peer->pairing.nonce_tag_valid = true;
+	peer->pairing.pairing_cfg.pairing_verification = true;
+
+	return 0;
+}
+
+
+/**
+ * nan_pairing_idp_pasn_init - Prepare PASN for an IDP with a paired peer
+ * @nan: NAN module context from nan_init()
+ * @pasn: PASN data for the handshake, with the own and peer addresses set
+ * @addr: NMI of the peer
+ * @initiator: Whether the local device is the PASN initiator
+ * @cipher: WPA_CIPHER_GCMP_256 or WPA_CIPHER_CCMP
+ * @pmkid: PMKID to use, or %NULL to build it from a new NIRA nonce and tag
+ * Returns: 0 on success, -1 on failure
+ *
+ * The NPK cached from the pairing with the peer is used as the PMK in the same
+ * way as in pairing verification. The caller registers the PASN callbacks.
+ */
+int nan_pairing_idp_pasn_init(struct nan_data *nan, struct pasn_data *pasn,
+			      const u8 *addr, bool initiator, int cipher,
+			      const u8 *pmkid)
+{
+	struct nan_peer *peer;
+	const struct wpabuf *npk;
+	struct wpabuf *rsnxe;
+	const u8 *nonce = NULL, *tag = NULL;
+	u8 npkid[NAN_NIRA_NONCE_LEN + NAN_NIRA_TAG_LEN];
+	int akmp;
+
+	peer = nan_get_peer(nan, addr);
+
+	/*
+	 * PASN uses the NAN cluster ID as the BSSID. In non-cluster operation,
+	 * use the peer's advertised cluster ID since the local cluster is not
+	 * available.
+	 */
+	if (is_zero_ether_addr(nan->cluster_id) && peer &&
+	    !is_zero_ether_addr(peer->peer_cluster_id))
+		pasn_set_bssid(pasn, peer->peer_cluster_id);
+	else
+		pasn_set_bssid(pasn, nan->cluster_id);
+
+	pasn_enable_kdk_derivation(pasn);
+
+	/*
+	 * Locate the cached pairing key using either the NIRA nonce/tag
+	 * advertised by the peer or, if NIRA is not present, the NPKID saved
+	 * during pairing. Without either identifier, authentication cannot
+	 * proceed.
+	 */
+	if (!peer || (!peer->pairing.nonce_tag_valid &&
+		      !peer->pairing.npkid_valid)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: IDP: No cached pairing identity for peer "
+			   MACSTR, MAC2STR(addr));
+		return -1;
+	}
+
+	if (peer->pairing.nonce_tag_valid) {
+		nonce = peer->pairing.nonce;
+		tag = peer->pairing.tag;
+	}
+
+	if (cipher == WPA_CIPHER_GCMP_256) {
+		pasn->cipher = WPA_CIPHER_GCMP_256;
+		pasn->group = 20;
+	} else {
+		pasn->cipher = WPA_CIPHER_CCMP;
+		pasn->group = 19;
+	}
+
+	os_free(pasn->pasn_groups);
+	pasn->pasn_groups = os_calloc(2, sizeof(*pasn->pasn_groups));
+	if (!pasn->pasn_groups)
+		return -1;
+	pasn->pasn_groups[0] = pasn->group;
+
+	/*
+	 * If NIRA information is unavailable, the pairing key is located using
+	 * the peer address.
+	 */
+	if (!nan->cfg->get_npk_akmp)
+		return -1;
+	npk = nan->cfg->get_npk_akmp(nan->cfg->cb_ctx, addr, nonce, tag, &akmp);
+	if (!npk) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: IDP: No cached pairing key for peer " MACSTR,
+			   MAC2STR(addr));
+		return -1;
+	}
+
+	pasn_set_akmp(pasn, akmp);
+
+	if (initiator) {
+		pasn_initiator_pmksa_cache_add(nan->initiator_pmksa,
+					       pasn->own_addr, addr,
+					       wpabuf_head_u8(npk),
+					       wpabuf_len(npk), NULL, akmp);
+		pasn->pmksa = nan->initiator_pmksa;
+	} else {
+		pasn_responder_pmksa_cache_add(nan->responder_pmksa,
+					       pasn->own_addr, addr,
+					       wpabuf_head_u8(npk),
+					       wpabuf_len(npk), NULL, akmp);
+		pasn->pmksa = nan->responder_pmksa;
+	}
+
+	/*
+	 * The PMKID used by the PASN exchange is either the one the responder
+	 * has to echo from the received first frame or a fresh one built from
+	 * a NIRA nonce and tag. It is used only for the PASN exchange.
+	 */
+	if (pmkid) {
+		os_memcpy(npkid, pmkid, PMKID_LEN);
+	} else if (nan_nira_get_tag_nonce(nan->cfg, npkid,
+					  &npkid[NAN_NIRA_NONCE_LEN]) < 0) {
+		wpa_printf(MSG_DEBUG, "NAN: IDP: Failed to build PMKID");
+		return -1;
+	}
+	pasn_set_custom_pmkid(pasn, npkid);
+
+	pasn_set_rsn_pairwise(pasn, pasn->cipher);
+	pasn_set_wpa_key_mgmt(pasn, pasn->akmp);
+
+	rsnxe = nan_pairing_generate_rsnxe(akmp, peer->non_cluster ||
+					   !nan->nan_started);
+	if (!rsnxe) {
+		wpa_printf(MSG_DEBUG, "NAN: IDP: Failed to build RSNXE");
+		return -1;
+	}
+	/* pasn_set_rsnxe_ie() copies the element */
+	pasn_set_rsnxe_ie(pasn, wpabuf_head_u8(rsnxe));
+	wpabuf_free(rsnxe);
+
+	return 0;
 }
 
 
@@ -637,6 +1303,82 @@ static void nan_pairing_add_csia(const struct nan_data *nan_data,
 
 
 /*
+ * With PKBST, identify the selected records to the peer during PASN setup
+ * with the same NAN Tags as in discovery.
+ */
+static void nan_pairing_add_pkbst_irsa(struct nan_data *nan,
+				       struct nan_peer *peer,
+				       struct wpabuf *buf, size_t start)
+{
+	u8 nonce[NAN_NIRA_NONCE_LEN];
+	u8 *tags = NULL;
+	u16 tags_len = 0;
+	bool is_publisher =
+		peer->pairing.self_pairing_role == NAN_PAIRING_ROLE_RESPONDER;
+
+	if (peer->bootstrap.pkbst_mode == NAN_PKBST_MODE_NONE ||
+	    nan_irsa_get_nonce_tag_tlv(nan, nonce, &tags, &tags_len,
+					is_publisher) < 0 ||
+	    !tags_len || wpabuf_tailroom(buf) < 3 + 1 + sizeof(nonce) +
+	    tags_len ||
+	    /* The NAN element carrying the attributes is limited to 255 */
+	    wpabuf_len(buf) - start + 3 + 1 + sizeof(nonce) + tags_len > 255) {
+		os_free(tags);
+		return;
+	}
+
+	wpabuf_put_u8(buf, NAN_ATTR_IRSA);
+	wpabuf_put_le16(buf, 1 + sizeof(nonce) + tags_len);
+	wpabuf_put_u8(buf, NAN_IRSA_CIPHER_VER_SIPHASH_2_4);
+	wpabuf_put_data(buf, nonce, sizeof(nonce));
+	wpabuf_put_data(buf, tags, tags_len);
+	os_free(tags);
+}
+
+
+/*
+ * Wi-Fi Aware spec R5, section 7.6.4: when both devices support NPK/PIK
+ * caching, they derive a pairwise PIK after pairing setup instead of exchanging
+ * NIKs. Cache it with the NPK so that the peer can be rediscovered and pairing
+ * verified with it later. Pairing verification keeps the cached entry.
+ */
+static void nan_pairing_cache_pik(struct nan_data *nan, struct nan_peer *peer)
+{
+	struct pasn_data *pasn = peer->pairing.pasn;
+	const struct nan_pik_cache_entry *cached_pik = NULL;
+	bool initiator =
+		peer->pairing.self_pairing_role == NAN_PAIRING_ROLE_INITIATOR;
+	u8 pik[NAN_PIK_LEN];
+
+	if (nan->pik_cache)
+		cached_pik = nan_pik_cache_get(nan->pik_cache, peer->nmi_addr);
+
+	/*
+	 * Derive a PIK only after successful pairing setup. Pairing
+	 * verification reuses the cached PIK and must not replace it.
+	 */
+	if (!nan->pik_cache || !nan->cfg->pairing_cfg.pik_caching ||
+	    !peer->pairing.pairing_cfg.pik_caching ||
+	    peer->bootstrap.pkbst_mode == NAN_PKBST_MODE_NONE ||
+	    cached_pik ||
+	    (peer->pairing.flags & NAN_PAIRING_FLAG_NPK_VERIFICATION) ||
+	    (pasn_get_akmp(pasn) == WPA_KEY_MGMT_SAE && !pasn->sae.tmp) ||
+	    !pasn->ptk.kdk_len || !pasn->pmk_len)
+		return;
+
+	if (nan_crypto_derive_pik(pasn->ptk.kdk, pasn->ptk.kdk_len,
+				  initiator ? nan->cfg->nmi_addr :
+				  peer->nmi_addr,
+				  initiator ? peer->nmi_addr :
+				  nan->cfg->nmi_addr, pik) == 0)
+		nan_pik_cache_add(nan->pik_cache, peer->nmi_addr, pik,
+				  pasn->pmk, pasn->pmk_len,
+				  pasn_get_akmp(pasn));
+	forced_memzero(pik, sizeof(pik));
+}
+
+
+/*
  * nan_pairing_prepare_pasn_elems - Prepare NAN element for pairing PASN frames
  * @nan_data: Pointer to NAN data structure
  * @peer: Pointer to NAN peer structure
@@ -653,6 +1395,7 @@ static void nan_pairing_add_csia(const struct nan_data *nan_data,
  *   (initiator, Wi-Fi Aware spec v4.0, section 7.6.4)
  * - NAN Pairing Bootstrapping attribute (NPBA), if available
  * - Pairing Bootstrapping Extended attribute (PBEA), if available
+ * - Identity Resolution Set attribute (IRSA), if available
  */
 static void nan_pairing_prepare_pasn_elems(struct nan_data *nan_data,
 					   struct nan_peer *peer,
@@ -699,17 +1442,23 @@ static void nan_pairing_prepare_pasn_elems(struct nan_data *nan_data,
 				wpabuf_free(pbea);
 			}
 		}
+
+		nan_pairing_add_pkbst_irsa(nan_data, peer, extra_ies,
+					   initial_len + 2);
 	} else {
 		const u8 *npkid = peer->pairing.pasn->custom_pmkid;
 
 		/*
-		 * Add NIRA with the same nonce and tag as in the NPKID.
-		 * NPKID is: NONCE || TAG.
+		 * Add the identity attribute with the same nonce and tag as in
+		 * the NPKID. NPKID is: Nonce || NAN Tag. With NPK/PIK caching
+		 * the tag is a PNTag and is carried in an IRSA.
 		 */
-		if (nan_add_nira(extra_ies, &npkid[NAN_NIRA_NONCE_LEN],
-				 npkid)) {
+		if (nan_pik_cache_get(nan_data->pik_cache, peer->nmi_addr))
+			nan_pairing_add_pntag_irsa(extra_ies, npkid,
+						   initial_len + 2);
+		else if (nan_add_nira(extra_ies, &npkid[NAN_NIRA_NONCE_LEN],
+				      npkid))
 			wpa_printf(MSG_DEBUG, "NAN: Failed to add NIRA");
-		}
 	}
 
 	*len_ptr = wpabuf_len(extra_ies) - initial_len - 2;
@@ -800,7 +1549,7 @@ int nan_pairing_initiate_pasn_auth(struct nan_data *nan_data, const u8 *addr,
 
 	/* Skip DW schedule negotiation for non-cluster (USD) peers. */
 	if (!nan_peer_no_shared_cluster(nan_data, peer->nmi_addr) &&
-	    nan_configure_peer_schedule(nan_data, peer, sched))
+	    nan_configure_peer_schedule(nan_data, peer, sched, false))
 		wpa_printf(MSG_DEBUG, "NAN: Could not configure peer schedule");
 	if (responder) {
 		if (peer->pairing.pending_auth1) {
@@ -863,6 +1612,14 @@ static void nan_pairing_done(struct nan_data *nan_data, struct nan_peer *peer)
 	peer->pairing.pairing_csid = cipher == WPA_CIPHER_GCMP_256 ?
 		NAN_CS_PK_PASN_256 : NAN_CS_PK_PASN_128;
 	peer->pairing.pairing_akmp = pasn_get_akmp(pasn);
+	nan_pairing_cache_pik(nan_data, peer);
+
+	/* Both pairing setup and verification leave an NPKSA in place */
+	peer->cm.npksa = true;
+
+	/* The NM-TK is installed only for pairing within the NAN cluster */
+	if (!nan_peer_no_shared_cluster(nan_data, peer->nmi_addr))
+		nan_cm_nm_tksa_established(nan_data, peer);
 
 	if (!nan_data->cfg->pairing_cfg.npk_caching ||
 	    !peer->pairing.pairing_cfg.npk_caching ||
@@ -983,6 +1740,12 @@ static int nan_send_nik(struct nan_data *nan_data, struct nan_peer *peer)
 	if (nan_peer_no_shared_cluster(nan_data, peer->nmi_addr)) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Pairing: Skipping post-PASN NIK send");
+		return 0;
+	}
+
+	if (peer->bootstrap.pkbst_mode != NAN_PKBST_MODE_NONE) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Pairing: PKBST pairing, don't send NIK");
 		return 0;
 	}
 
@@ -1122,10 +1885,18 @@ static int nan_pairing_derive_nd_pmk(struct nan_data *nan_data,
 						pasn->ptk.kdk_len, csid,
 						initiator_nmi, responder_nmi,
 						nd_pmk);
-	if (ret)
+	if (ret) {
 		wpa_printf(MSG_INFO,
 			   "NAN: Pairing: Failed to derive ND PMK");
-	return ret;
+		nan_pairing_clear_nd_pmk(peer);
+		return ret;
+	}
+
+	/* Cache the ND-PMK for NDP setup with the paired peer. */
+	os_memcpy(peer->pairing.nd_pmk, nd_pmk, PMK_LEN);
+	peer->pairing.nd_pmk_valid = true;
+
+	return 0;
 }
 
 
@@ -1314,6 +2085,7 @@ static int nan_pairing_process_elems(struct nan_data *nan_data,
 	size_t ies_len;
 	const u8 *buf;
 	struct wpabuf *ie_buf;
+	struct ieee802_11_elems elems;
 	struct nan_attrs attrs;
 	int ret;
 
@@ -1326,21 +2098,20 @@ static int nan_pairing_process_elems(struct nan_data *nan_data,
 	ies = mgmt->u.auth.variable;
 	ies_len = len - offsetof(struct ieee80211_mgmt, u.auth.variable);
 
-	buf = get_vendor_ie(ies, ies_len, NAN_IE_VENDOR_TYPE);
-	if (!buf)
+	if (ieee802_11_parse_elems(ies, ies_len, &elems, 0) == ParseFailed ||
+	    !elems.nan_ie)
 		return -1;
 
-	ie_buf = ieee802_11_defrag(buf + 2, buf[1], false);
+	ie_buf = ieee802_11_defrag(elems.nan_ie, elems.nan_len, false);
 	if (!ie_buf)
 		return -1;
 
 	buf = wpabuf_head(ie_buf);
-	ret = nan_parse_attrs(nan_data, &buf[4], wpabuf_len(ie_buf) - 4,
-			      &attrs);
+	ret = nan_parse_attrs(&buf[4], wpabuf_len(ie_buf) - 4, &attrs);
 	if (ret)
 		goto fail;
 
-	nan_parse_peer_dev_capa_ext(nan_data, peer, &attrs);
+	nan_parse_peer_dev_capa_ext(peer, &attrs);
 	nan_parse_pbea(nan_data, peer, &attrs);
 
 	if (!attrs.cipher_suite_info || !attrs.cipher_suite_info_len ||
@@ -1351,7 +2122,7 @@ static int nan_pairing_process_elems(struct nan_data *nan_data,
 	}
 
 
-	nan_attrs_clear(nan_data, &attrs);
+	nan_attrs_clear(&attrs);
 fail:
 	wpabuf_free(ie_buf);
 	return ret;
@@ -1423,6 +2194,24 @@ static int nan_pairing_handle_auth_1(struct nan_data *nan_data,
 }
 
 
+/* KeyAuth of the FKCE in a received PASN authentication frame */
+static struct wpabuf *
+nan_pairing_get_key_auth(const struct ieee80211_mgmt *mgmt, size_t len)
+{
+	const u8 *ie;
+	size_t ies_len;
+
+	if (len < offsetof(struct ieee80211_mgmt, u.auth.variable))
+		return NULL;
+	ies_len = len - offsetof(struct ieee80211_mgmt, u.auth.variable);
+	ie = get_ie_ext(mgmt->u.auth.variable, ies_len,
+			WLAN_EID_EXT_FILS_KEY_CONFIRM);
+	if (!ie || ie[1] < 2)
+		return NULL;
+	return wpabuf_alloc_copy(ie + 3, ie[1] - 1);
+}
+
+
 static int nan_pairing_handle_auth_2(struct nan_data *nan_data,
 				     struct nan_peer *peer,
 				     const struct ieee80211_mgmt *mgmt,
@@ -1430,6 +2219,10 @@ static int nan_pairing_handle_auth_2(struct nan_data *nan_data,
 {
 	struct wpa_pasn_params_data pasn_data;
 	struct pasn_data *pasn = peer->pairing.pasn;
+
+	/* Verified by nan_pairing_verify_auth2() once SAE is processed */
+	wpabuf_free(peer->pairing.peer_key_auth);
+	peer->pairing.peer_key_auth = nan_pairing_get_key_auth(mgmt, len);
 
 	if (wpa_pasn_auth_rx(peer->pairing.pasn, (const u8 *)mgmt, len,
 			     &pasn_data) < 0) {
@@ -1463,7 +2256,19 @@ static int nan_pairing_handle_auth_3(struct nan_data *nan_data,
 		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 		wpa_printf(MSG_DEBUG, "NAN: Pairing: Handle Auth3 failed");
 	} else {
-		if (nan_pairing_derive_nd_pmk(nan_data, peer, nd_pmk)) {
+		/* Mutual PKBST: the initiator confirms its identity in M3 */
+		if (nan_pairing_pkbst_setup(peer) &&
+		    peer->bootstrap.pkbst_mode == NAN_PKBST_MODE_MUTUAL) {
+			struct wpabuf *key_auth;
+
+			key_auth = nan_pairing_get_key_auth(mgmt, len);
+			if (nan_pairing_verify_fkce(nan_data, peer, key_auth))
+				status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			wpabuf_free(key_auth);
+		}
+
+		if (status == WLAN_STATUS_SUCCESS &&
+		    nan_pairing_derive_nd_pmk(nan_data, peer, nd_pmk)) {
 			status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 			wpa_printf(MSG_DEBUG,
 				   "NAN: Pairing: Failed to derive ND PMK");
@@ -1517,7 +2322,7 @@ int nan_pairing_auth_rx(struct nan_data *nan_data,
 	u16 auth_alg, auth_transaction, status_code;
 	int ret;
 	struct wpabuf *nan_ie;
-	const u8 *buf;
+	struct ieee802_11_elems elems;
 
 	if (len < offsetof(struct ieee80211_mgmt, u.auth.variable))
 		return -1;
@@ -1587,17 +2392,17 @@ int nan_pairing_auth_rx(struct nan_data *nan_data,
 		return nan_pairing_handle_auth_3(nan_data, peer, mgmt, len);
 	}
 
-	buf = get_vendor_ie(mgmt->u.auth.variable,
-			    len - offsetof(struct ieee80211_mgmt,
-					   u.auth.variable),
-			    NAN_IE_VENDOR_TYPE);
-	if (!buf) {
+	if (ieee802_11_parse_elems(mgmt->u.auth.variable,
+				   len - offsetof(struct ieee80211_mgmt,
+						  u.auth.variable),
+				   &elems, 0) == ParseFailed ||
+	    !elems.nan_ie) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Pairing: NAN pairing element not found in Authentication frame 1");
 		return -1;
 	}
 
-	nan_ie = ieee802_11_defrag(buf + 2, buf[1], false);
+	nan_ie = ieee802_11_defrag(elems.nan_ie, elems.nan_len, false);
 	if (!nan_ie) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Pairing: No NAN element in PASN Authentication frame");
@@ -1852,6 +2657,8 @@ bool nan_pairing_followup_rx(struct nan_data *nan_data, const u8 *peer_addr,
 		nik_kde->cipher_ver, be_to_host32(lifetime_kde->lifetime_sec),
 		pasn_get_akmp(pasn),
 		pasn_get_pmk(pasn), pasn_get_pmk_len(pasn));
+	os_memcpy(peer->pairing.peer_nik, nik_kde->nik, NAN_NIK_LEN);
+	peer->pairing.peer_nik_valid = true;
 
 	if (peer->pairing.self_pairing_role == NAN_PAIRING_ROLE_RESPONDER)
 		nan_send_nik(nan_data, peer);
@@ -1918,6 +2725,27 @@ int nan_pairing_set_cipher_suites(struct nan_data *nan, u32 value)
 }
 
 
+int nan_pairing_set_pik_caching(struct nan_data *nan, bool value)
+{
+	wpa_printf(MSG_DEBUG, "NAN: SET: PIK caching: %d -> %d",
+		   nan->cfg->pairing_cfg.pik_caching, value);
+	nan->cfg->pairing_cfg.pik_caching = value;
+	return 0;
+}
+
+
+int nan_pairing_set_extended_pkbst_method(struct nan_data *nan, u8 value)
+{
+	if (value & ~(NAN_PBEA_PKBST_ONE_WAY | NAN_PBEA_PKBST_MUTUAL))
+		return -1;
+
+	wpa_printf(MSG_DEBUG, "NAN: SET: PKBST methods: 0x%x -> 0x%x",
+		   nan->cfg->pairing_cfg.extended_pkbst_method, value);
+	nan->cfg->pairing_cfg.extended_pkbst_method = value;
+	return 0;
+}
+
+
 int nan_pairing_set_nik(struct nan_data *nan, const u8 *nik, size_t nik_len)
 {
 	u8 nonce[NAN_NIRA_NONCE_LEN];
@@ -1969,6 +2797,315 @@ int nan_pairing_set_nik_lifetime(struct nan_data *nan, u32 lifetime)
 }
 
 
+/* A provisioned record is a PKRA body holding exactly one record */
+static int nan_pairing_parse_pkr_blob(const u8 *blob, size_t len,
+				      struct nan_pkr *pkr)
+{
+	int res;
+
+	if (!blob || len < 1 || blob[0] != 1) {
+		wpa_printf(MSG_INFO,
+			   "NAN: PKR blob must contain exactly one record");
+		return -1;
+	}
+
+	res = nan_pkr_parse(blob + 1, len - 1, pkr);
+	if (res < 0 || (size_t) res != len - 1) {
+		wpa_printf(MSG_INFO, "NAN: Invalid PKR blob");
+		return -1;
+	}
+
+	return 0;
+}
+
+
+/*
+ * The IIK of the local record resolves Source NAN Tags and its GIKs resolve
+ * Group NAN Tags (Wi-Fi Aware spec R5, Table 24), so keep them in the identity
+ * key lists that tag generation and resolution use.
+ */
+static void nan_pairing_self_pkr_iks(struct nan_data *nan,
+				     const struct nan_pkr *pkr, bool add)
+{
+	unsigned int i;
+
+	if (!pkr->valid)
+		return;
+
+	if (add)
+		nan_add_nik(nan, pkr->iik, NAN_NIK_TYPE_SELF, true);
+	else
+		nan_remove_nik(nan, pkr->iik, NAN_NIK_TYPE_SELF);
+	for (i = 0; i < pkr->num_giks; i++) {
+		if (add)
+			nan_add_nik(nan, pkr->giks[i], NAN_NIK_TYPE_GROUP,
+				    true);
+		else
+			nan_remove_nik(nan, pkr->giks[i], NAN_NIK_TYPE_GROUP);
+	}
+}
+
+
+/**
+ * nan_pairing_set_self_pkr - Install the local Public Key Record
+ * @nan: NAN data
+ * @blob: Number of PKRs (1) followed by one signed record
+ * @len: Length of @blob
+ * Returns: 0 on success, -1 on failure
+ *
+ * The current record is kept unless the new one parses and verifies.
+ * Installing a record with a different IPK invalidates the configured ISK.
+ */
+int nan_pairing_set_self_pkr(struct nan_data *nan, const u8 *blob,
+			     size_t len)
+{
+	struct nan_pkr pkr;
+
+	if (!nan || nan_pairing_parse_pkr_blob(blob, len, &pkr) < 0)
+		return -1;
+
+	if (!nan->self_pkr.valid ||
+	    os_memcmp(nan->self_pkr.ipk, pkr.ipk, NAN_IPK_LEN) != 0)
+		os_memset(nan->self_isk, 0, sizeof(nan->self_isk));
+	nan_pairing_self_pkr_iks(nan, &nan->self_pkr, false);
+	nan->self_pkr = pkr;
+	nan_pairing_self_pkr_iks(nan, &nan->self_pkr, true);
+	wpa_printf(MSG_DEBUG, "NAN: Local PKR installed");
+	return 0;
+}
+
+
+/* Default Valid Duration of a locally generated record: one week */
+#define NAN_PKR_DEFAULT_VALID_DURATION (7 * 24 * 60)
+
+/* Generate a P-256 key pair; the IPK is the compressed public point */
+static int nan_pairing_gen_ipk(u8 *ipk, u8 *isk)
+{
+	struct crypto_ec_key *key;
+	struct crypto_bignum *priv = NULL;
+	struct wpabuf *spki = NULL;
+	int ret = -1;
+
+	key = crypto_ec_key_gen(19);
+	if (!key)
+		return -1;
+
+	/* SubjectPublicKeyInfo ends with the compressed point */
+	spki = crypto_ec_key_get_subject_public_key(key);
+	priv = crypto_ec_key_get_private_key(key);
+	if (!spki || wpabuf_len(spki) < NAN_IPK_LEN || !priv ||
+	    crypto_bignum_to_bin(priv, isk, NAN_ISK_LEN, NAN_ISK_LEN) < 0)
+		goto out;
+	os_memcpy(ipk, wpabuf_head_u8(spki) + wpabuf_len(spki) - NAN_IPK_LEN,
+		  NAN_IPK_LEN);
+	if (ipk[0] != 0x02 && ipk[0] != 0x03)
+		goto out;
+	ret = 0;
+out:
+	crypto_bignum_deinit(priv, 1);
+	wpabuf_free(spki);
+	crypto_ec_key_deinit(key);
+	return ret;
+}
+
+
+/**
+ * nan_pairing_generate_self_pkr - Generate a new local Public Key Record
+ * @nan: NAN data
+ * Returns: 0 on success, -1 on failure
+ *
+ * A new key pair and IIK are generated. Operation Control, Valid Duration,
+ * and the GIKs of the current record are kept, since group membership does
+ * not change with the individual identity; the first record gets one random
+ * GIK. The current record is replaced only if generation succeeds.
+ */
+int nan_pairing_generate_self_pkr(struct nan_data *nan)
+{
+	struct nan_pkr pkr;
+	u8 isk[NAN_ISK_LEN];
+	int ret = -1;
+
+	if (!nan)
+		return -1;
+
+	os_memset(&pkr, 0, sizeof(pkr));
+	if (nan->self_pkr.valid) {
+		pkr.op_ctrl = nan->self_pkr.op_ctrl & ~NAN_PKR_OP_CTRL_REVOKED;
+		pkr.valid_duration = nan->self_pkr.valid_duration;
+		pkr.num_giks = nan->self_pkr.num_giks;
+		os_memcpy(pkr.giks, nan->self_pkr.giks, sizeof(pkr.giks));
+	}
+	if (!pkr.valid_duration)
+		pkr.valid_duration = NAN_PKR_DEFAULT_VALID_DURATION;
+	if (!pkr.num_giks) {
+		pkr.num_giks = 1;
+		if (os_get_random(pkr.giks[0], NAN_GIK_LEN) < 0)
+			goto out;
+	}
+
+	if (nan_pairing_gen_ipk(pkr.ipk, isk) < 0 ||
+	    os_get_random(pkr.iik, NAN_IIK_LEN) < 0) {
+		wpa_printf(MSG_INFO, "NAN: Failed to generate PKR keys");
+		goto out;
+	}
+	pkr.valid = true;
+	os_get_reltime(&pkr.created_at);
+
+	nan_pairing_self_pkr_iks(nan, &nan->self_pkr, false);
+	/* Keep the replaced record so that peers can be told to delete it */
+	nan->old_self_pkr = nan->self_pkr;
+	os_memcpy(nan->old_self_isk, nan->self_isk, NAN_ISK_LEN);
+	nan->self_pkr = pkr;
+	os_memcpy(nan->self_isk, isk, NAN_ISK_LEN);
+	nan_pairing_self_pkr_iks(nan, &nan->self_pkr, true);
+	wpa_printf(MSG_DEBUG, "NAN: Local PKR generated (GIKs=%u)",
+		   pkr.num_giks);
+	ret = 0;
+out:
+	forced_memzero(isk, sizeof(isk));
+	return ret;
+}
+
+
+/**
+ * nan_pairing_set_pkr_op_ctrl - Set Operation Control on the self PKR
+ * @nan: NAN data
+ * @op_ctrl: Operation Control value (NAN_PKR_CTRL_* bits)
+ */
+void nan_pairing_set_pkr_op_ctrl(struct nan_data *nan, u16 op_ctrl)
+{
+	if (!nan || !nan_pairing_is_pkr_usable(&nan->self_pkr))
+		return;
+
+	nan->self_pkr.op_ctrl = op_ctrl;
+	nan->self_pkr.valid_duration =
+		(op_ctrl & NAN_PKR_OP_CTRL_ONE_TIME_USE) ?
+		5 : NAN_PKR_DEFAULT_VALID_DURATION;
+}
+
+
+/**
+ * nan_pairing_get_self_pkr - Export the local Public Key Record
+ * @nan: NAN data
+ * Returns: Number of PKRs (1) followed by the signed record, or %NULL
+ *
+ * The export is what a peer is provisioned with. It is signed with the ISK
+ * but never contains it, and it is only available when the ISK matching the
+ * record is configured. The caller is responsible for freeing the returned
+ * buffer.
+ */
+struct wpabuf * nan_pairing_get_self_pkr(struct nan_data *nan)
+{
+	static const u8 zero_isk[NAN_ISK_LEN];
+	const struct nan_pkr *pkrs[1];
+	const u8 *isks[1];
+	struct wpabuf *buf;
+
+	if (!nan || !nan_pairing_is_pkr_usable(&nan->self_pkr) ||
+	    os_memcmp(nan->self_isk, zero_isk, NAN_ISK_LEN) == 0)
+		return NULL;
+
+	buf = wpabuf_alloc(1 + 2 + NAN_ELEMENT_MAX_SIZE);
+	pkrs[0] = &nan->self_pkr;
+	isks[0] = nan->self_isk;
+	if (!buf || nan_pkra_encode(buf, pkrs, isks, 1) < 0) {
+		wpabuf_free(buf);
+		return NULL;
+	}
+
+	return buf;
+}
+
+
+/* The IIK of a peer record resolves the peer's Source NAN Tags */
+static void nan_pairing_store_peer_pkr(struct nan_data *nan,
+				       struct nan_pkr *dst,
+				       const struct nan_pkr *pkr)
+{
+	if (dst->valid &&
+	    os_memcmp(dst->iik, pkr->iik, NAN_IIK_LEN) != 0)
+		nan_remove_nik(nan, dst->iik, NAN_NIK_TYPE_PEER);
+	*dst = *pkr;
+	nan_add_nik(nan, dst->iik, NAN_NIK_TYPE_PEER, true);
+}
+
+
+/**
+ * nan_pairing_set_peer_pkr - Provision a peer Public Key Record
+ * @nan: NAN data
+ * @peer_addr: Peer NMI address or %NULL if the peer is not yet known
+ * @blob: Number of PKRs (1) followed by one signed record
+ * @len: Length of @blob
+ * Returns: 0 on success, -1 on failure
+ *
+ * Without a known peer, the record is staged and applied to the next peer
+ * that is added.
+ */
+int nan_pairing_set_peer_pkr(struct nan_data *nan, const u8 *peer_addr,
+			     const u8 *blob, size_t len)
+{
+	struct nan_peer *peer = NULL;
+	struct nan_pkr pkr;
+
+	if (!nan || nan_pairing_parse_pkr_blob(blob, len, &pkr) < 0)
+		return -1;
+
+	if (peer_addr) {
+		peer = nan_get_peer(nan, peer_addr);
+		if (!peer) {
+			wpa_printf(MSG_DEBUG, "NAN: Unknown peer " MACSTR,
+				   MAC2STR(peer_addr));
+			return -1;
+		}
+	}
+
+	nan_pairing_store_peer_pkr(nan,
+				   peer ? &peer->peer_pkr :
+				   &nan->pending_peer_pkr, &pkr);
+	wpa_printf(MSG_DEBUG, "NAN: Peer PKR %s",
+		   peer ? "installed" : "staged for the next peer");
+	return 0;
+}
+
+
+/**
+ * nan_pairing_add_peer - Apply a staged peer Public Key Record
+ * @nan: NAN data
+ * @peer: Newly added peer
+ *
+ * The staged record belongs to a single peer, so it is moved rather than
+ * copied. The identity key registered at staging time stays in place.
+ */
+void nan_pairing_add_peer(struct nan_data *nan, struct nan_peer *peer)
+{
+	if (!nan->pending_peer_pkr.valid || peer->peer_pkr.valid)
+		return;
+
+	peer->peer_pkr = nan->pending_peer_pkr;
+	os_memset(&nan->pending_peer_pkr, 0, sizeof(nan->pending_peer_pkr));
+	wpa_printf(MSG_DEBUG, "NAN: Staged PKR applied to peer " MACSTR,
+		   MAC2STR(peer->nmi_addr));
+}
+
+
+/**
+ * nan_pairing_set_self_isk - Set the Individual Secret Key of the local PKR
+ * @nan: NAN data
+ * @isk: P-256 private key
+ * @len: Length of @isk; must be NAN_ISK_LEN
+ * Returns: 0 on success, -1 on failure
+ */
+int nan_pairing_set_self_isk(struct nan_data *nan, const u8 *isk,
+			     size_t len)
+{
+	if (!nan || !isk || len != NAN_ISK_LEN)
+		return -1;
+
+	os_memcpy(nan->self_isk, isk, NAN_ISK_LEN);
+	return 0;
+}
+
+
 bool nan_pairing_is_peer_paired(struct nan_data *nan_data, const u8 *peer_addr)
 {
 	struct nan_peer *peer;
@@ -1993,6 +3130,7 @@ void nan_pairing_unpair_peer(struct nan_data *nan_data, const u8 *peer_addr)
 		   MAC2STR(peer->nmi_addr));
 
 	peer->pairing.flags &= ~NAN_PAIRING_FLAG_PAIRED;
+	nan_cm_unpair_peer(nan_data, peer);
 	nan_pairing_deinit_peer(nan_data, peer, true);
 }
 
@@ -2090,6 +3228,56 @@ nan_pairing_build_nika(struct nan_data *nan_data, const struct nan_peer *peer,
 }
 
 
+/**
+ * Wi-Fi Aware spec R5, section 7.6.8: the Pairing Responder includes an FKCE in
+ * PASN auth 2 whose KeyAuth is signed with the ISK of its record; in mutual
+ * PKBST, the Pairing Initiator also includes one in PASN auth 3. The element is
+ * appended to the extra elements of the next PASN Authentication frame.
+ */
+static int nan_pairing_add_fkce(struct nan_data *nan, struct nan_peer *peer)
+{
+	struct pasn_data *pasn = peer->pairing.pasn;
+	bool responder =
+		peer->pairing.self_pairing_role == NAN_PAIRING_ROLE_RESPONDER;
+	const u8 *init_nmi, *resp_nmi;
+	struct wpabuf *input, *key_auth = NULL, *ies = NULL;
+	int ret = -1;
+
+	if (!nan_pairing_pkbst_setup(peer) ||
+	    (!responder && peer->bootstrap.pkbst_mode != NAN_PKBST_MODE_MUTUAL))
+		return 0;
+
+	init_nmi = responder ? peer->nmi_addr : nan->cfg->nmi_addr;
+	resp_nmi = responder ? nan->cfg->nmi_addr : peer->nmi_addr;
+	input = nan_crypto_build_fkce_input(&pasn->sae, nan->self_pkr.ipk,
+					    init_nmi, resp_nmi, responder);
+	if (input)
+		key_auth = nan_crypto_compute_fkce(nan->self_isk, input);
+	if (!key_auth || wpabuf_len(key_auth) > 254) {
+		wpa_printf(MSG_INFO, "NAN: Pairing: Failed to build FKCE");
+		goto out;
+	}
+
+	ies = wpabuf_alloc(pasn->extra_ies_len + 3 + wpabuf_len(key_auth));
+	if (!ies)
+		goto out;
+	if (pasn->extra_ies_len)
+		wpabuf_put_data(ies, pasn->extra_ies, pasn->extra_ies_len);
+	wpabuf_put_u8(ies, WLAN_EID_EXTENSION);
+	wpabuf_put_u8(ies, 1 + wpabuf_len(key_auth));
+	wpabuf_put_u8(ies, WLAN_EID_EXT_FILS_KEY_CONFIRM);
+	wpabuf_put_buf(ies, key_auth);
+	ret = pasn_set_extra_ies(pasn, wpabuf_head(ies), wpabuf_len(ies));
+	wpa_printf(MSG_DEBUG, "NAN: Pairing: FKCE added to PASN auth %d",
+		   responder ? 2 : 3);
+out:
+	wpabuf_free(ies);
+	wpabuf_free(key_auth);
+	wpabuf_free(input);
+	return ret;
+}
+
+
 /*
  * nan_pairing_prepare_data_element - PASN callback for pairing data
  *
@@ -2137,6 +3325,9 @@ static int nan_pairing_prepare_data_element(void *ctx, const u8 *peer_addr)
 						 pasn->ptk.tk_len) == 0)
 			peer->pairing.nm_tk_installed = true;
 	}
+
+	if (nan_pairing_add_fkce(nan_data, peer) < 0)
+		return -1;
 
 	if (!is_non_cluster)
 		return 0;
@@ -2354,4 +3545,233 @@ void nan_pairing_store_sae_pmkid(struct nan_data *nan_data, const u8 *addr)
 	wpa_printf(MSG_DEBUG,
 		   "NAN: Pairing: Stored SAE PMKID for " MACSTR,
 		   MAC2STR(addr));
+}
+
+
+/* Category, Action, OUI, OUI Type and OUI Subtype of a NAF */
+#define NAN_PT_HDR_LEN (1 + 1 + 3 + 1 + 1)
+
+
+/* First attribute with @id in a list of NAN attributes */
+static const u8 * nan_pairing_find_attr(const u8 *pos, size_t len, u8 id)
+{
+	const u8 *end = pos + len;
+
+	while (end - pos >= NAN_ATTR_HDR_LEN) {
+		u16 attr_len = WPA_GET_LE16(pos + 1);
+
+		if (end - pos - NAN_ATTR_HDR_LEN < attr_len)
+			return NULL;
+		if (pos[0] == id)
+			return pos;
+		pos += NAN_ATTR_HDR_LEN + attr_len;
+	}
+	return NULL;
+}
+
+
+struct nan_pt_rx {
+	struct nan_data *nan;
+	struct nan_peer *peer;
+	unsigned int accepted;
+};
+
+
+/*
+ * Wi-Fi Aware spec R5 draft v0.0.16, section 7.6.8: a revoked record asks the
+ * recipient to delete the stored record with the same IPK and IIK; otherwise
+ * the record replaces the one held for the peer.
+ */
+static int nan_pairing_rx_pt_pkr(void *ctx, const struct nan_pkr *pkr)
+{
+	struct nan_pt_rx *rx = ctx;
+	struct nan_peer *peer = rx->peer;
+	bool revoked = !!(pkr->op_ctrl & NAN_PKR_OP_CTRL_REVOKED);
+
+	if (revoked) {
+		if (!peer->peer_pkr.valid ||
+		    os_memcmp(peer->peer_pkr.ipk, pkr->ipk, NAN_IPK_LEN) != 0 ||
+		    os_memcmp(peer->peer_pkr.iik, pkr->iik, NAN_IIK_LEN) != 0)
+			return 0;
+		nan_remove_nik(rx->nan, peer->peer_pkr.iik, NAN_NIK_TYPE_PEER);
+		os_memset(&peer->peer_pkr, 0, sizeof(peer->peer_pkr));
+		wpa_printf(MSG_DEBUG, "NAN: PT: Peer PKR revoked");
+	} else {
+		if (!nan_pairing_is_pkr_usable(pkr))
+			return 0;
+		nan_pairing_store_peer_pkr(rx->nan, &peer->peer_pkr, pkr);
+		wpa_printf(MSG_DEBUG, "NAN: PT: Peer PKR updated");
+	}
+
+	rx->accepted++;
+	if (rx->nan->cfg->pkr_updated)
+		rx->nan->cfg->pkr_updated(rx->nan->cfg->cb_ctx, peer->nmi_addr,
+					  pkr->iik, revoked);
+	return 0;
+}
+
+
+static void nan_pairing_send_pt_response(struct nan_data *nan,
+					 struct nan_peer *peer, u8 token,
+					 u8 status)
+{
+	struct wpabuf *buf;
+
+	if (!nan->cfg->send_naf)
+		return;
+	buf = wpabuf_alloc(NAN_PT_HDR_LEN + NAN_ATTR_HDR_LEN + 3);
+	if (!buf)
+		return;
+
+	wpabuf_put_u8(buf, WLAN_ACTION_PROTECTED_DUAL);
+	wpabuf_put_u8(buf, WLAN_PA_VENDOR_SPECIFIC);
+	wpabuf_put_be24(buf, OUI_WFA);
+	wpabuf_put_u8(buf, NAN_NAF_OUI_TYPE);
+	wpabuf_put_u8(buf, NAN_SUBTYPE_PROTECTED_TRANSPORT);
+	wpabuf_put_u8(buf, NAN_ATTR_PTA);
+	wpabuf_put_le16(buf, 3);
+	wpabuf_put_u8(buf, token);
+	wpabuf_put_u8(buf, 0); /* Attribute Control: no list of PT-TLVs */
+	wpabuf_put_u8(buf, NAN_PTA_TYPE_RESPONSE |
+		      (status << NAN_PTA_STATUS_SHIFT));
+	nan->cfg->send_naf(nan->cfg->cb_ctx, peer->nmi_addr, NULL,
+			   nan->cluster_id, buf);
+	wpabuf_free(buf);
+}
+
+
+/**
+ * nan_pairing_rx_pt - Process a received Protected Transport NAF
+ * @nan: NAN data
+ * @peer: Sending peer
+ * @mgmt: Received frame; only protected frames reach this function
+ * @len: Length of @mgmt
+ * Returns: 0 on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5 draft v0.0.16, section 7.6.8 and Table 156: a request
+ * carries a PTA with a nonzero Dialog Token and may carry a PKRA. Records are
+ * accepted only from paired peers, and the request is answered with a
+ * response PTA echoing the Dialog Token.
+ */
+int nan_pairing_rx_pt(struct nan_data *nan, struct nan_peer *peer,
+		      const struct ieee80211_mgmt *mgmt, size_t len)
+{
+	const u8 *attrs = mgmt->u.action.u.naf.variable;
+	size_t attrs_len = len - IEEE80211_MIN_ACTION_LEN(naf);
+	const u8 *pta, *pkra;
+	struct nan_pt_rx rx;
+	u8 token, type;
+
+	pta = nan_pairing_find_attr(attrs, attrs_len, NAN_ATTR_PTA);
+	if (!pta || WPA_GET_LE16(pta + 1) < 3) {
+		wpa_printf(MSG_DEBUG, "NAN: PT: Missing or invalid PTA");
+		return -1;
+	}
+	token = pta[3];
+	type = pta[5] & NAN_PTA_TYPE_MASK;
+
+	if (type == NAN_PTA_TYPE_RESPONSE) {
+		wpa_printf(MSG_DEBUG, "NAN: PT: Response (token %u status %u)",
+			   token, pta[5] >> NAN_PTA_STATUS_SHIFT);
+		return 0;
+	}
+	if (type != NAN_PTA_TYPE_REQUEST || !token) {
+		wpa_printf(MSG_DEBUG, "NAN: PT: Unsupported PTA");
+		return -1;
+	}
+
+	if (!nan_pairing_is_peer_paired(nan, peer->nmi_addr)) {
+		wpa_printf(MSG_DEBUG, "NAN: PT: Peer not paired");
+		nan_pairing_send_pt_response(nan, peer, token,
+					     NAN_PTA_STATUS_REJECTED);
+		return -1;
+	}
+
+	os_memset(&rx, 0, sizeof(rx));
+	rx.nan = nan;
+	rx.peer = peer;
+	pkra = nan_pairing_find_attr(attrs, attrs_len, NAN_ATTR_PKRA);
+	if (pkra)
+		nan_pkra_parse(pkra + NAN_ATTR_HDR_LEN, WPA_GET_LE16(pkra + 1),
+			       nan_pairing_rx_pt_pkr, &rx);
+
+	nan_pairing_send_pt_response(nan, peer, token,
+				     !pkra || rx.accepted ?
+				     NAN_PTA_STATUS_ACCEPTED :
+				     NAN_PTA_STATUS_REJECTED);
+	return 0;
+}
+
+
+/**
+ * nan_pairing_send_pkr_update - Send the local record to a paired peer
+ * @nan: NAN data
+ * @peer: Paired peer to receive the update
+ * @send_revoked: Whether to also send the replaced record as revoked
+ * Returns: 0 on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5 draft v0.0.16, section 7.6.8: records are sent through a
+ * secured channel, here a Protected Transport request. A revoked record
+ * has the Revoked bit set and a Valid Duration of zero, and is placed before
+ * the record replacing it.
+ */
+int nan_pairing_send_pkr_update(struct nan_data *nan, struct nan_peer *peer,
+				bool send_revoked)
+{
+	struct nan_pkr revoked;
+	const struct nan_pkr *pkrs[2];
+	const u8 *isks[2];
+	unsigned int n = 0;
+	struct wpabuf *buf;
+	u8 *len_pos;
+	int ret = -1;
+
+	if (!nan || !peer ||
+	    !nan_pairing_is_peer_paired(nan, peer->nmi_addr) ||
+	    !nan_pairing_is_pkr_usable(&nan->self_pkr) ||
+	    !nan->cfg->send_naf) {
+		wpa_printf(MSG_DEBUG, "NAN: Cannot send PKR update");
+		return -1;
+	}
+
+	if (send_revoked && nan->old_self_pkr.valid) {
+		revoked = nan->old_self_pkr;
+		revoked.op_ctrl |= NAN_PKR_OP_CTRL_REVOKED;
+		revoked.valid_duration = 0;
+		pkrs[n] = &revoked;
+		isks[n++] = nan->old_self_isk;
+	}
+	pkrs[n] = &nan->self_pkr;
+	isks[n++] = nan->self_isk;
+
+	buf = wpabuf_alloc(NAN_PT_HDR_LEN + NAN_ATTR_HDR_LEN + 3 +
+			   NAN_ATTR_HDR_LEN + 1 + n * NAN_PKR_MAX_LEN);
+	if (!buf)
+		return -1;
+	wpabuf_put_u8(buf, WLAN_ACTION_PROTECTED_DUAL);
+	wpabuf_put_u8(buf, WLAN_PA_VENDOR_SPECIFIC);
+	wpabuf_put_be24(buf, OUI_WFA);
+	wpabuf_put_u8(buf, NAN_NAF_OUI_TYPE);
+	wpabuf_put_u8(buf, NAN_SUBTYPE_PROTECTED_TRANSPORT);
+
+	wpabuf_put_u8(buf, NAN_ATTR_PTA);
+	wpabuf_put_le16(buf, 3);
+	wpabuf_put_u8(buf, nan_get_next_dialog_token(nan));
+	wpabuf_put_u8(buf, 0); /* Attribute Control: no list of PT-TLVs */
+	wpabuf_put_u8(buf, NAN_PTA_TYPE_REQUEST);
+
+	wpabuf_put_u8(buf, NAN_ATTR_PKRA);
+	len_pos = wpabuf_put(buf, 2);
+	if (nan_pkra_encode(buf, pkrs, isks, n) < 0)
+		goto out;
+	WPA_PUT_LE16(len_pos, wpabuf_len(buf) -
+		     (len_pos + 2 - wpabuf_head_u8(buf)));
+
+	ret = nan->cfg->send_naf(nan->cfg->cb_ctx, peer->nmi_addr, NULL,
+				 nan->cluster_id, buf);
+	wpa_printf(MSG_DEBUG, "NAN: PKR update (%u records) to " MACSTR ": %d",
+		   n, MAC2STR(peer->nmi_addr), ret);
+out:
+	wpabuf_free(buf);
+	return ret;
 }

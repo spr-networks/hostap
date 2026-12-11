@@ -63,7 +63,8 @@
 			 WPA_KEY_MGMT_FT_SAE | \
 			 WPA_KEY_MGMT_FT_SAE_EXT_KEY | \
 			 WPA_KEY_MGMT_FT_FILS_SHA256 | \
-			 WPA_KEY_MGMT_FT_FILS_SHA384)
+			 WPA_KEY_MGMT_FT_FILS_SHA384 | \
+			 WPA_KEY_MGMT_FT_PQC_8021X)
 
 static inline int wpa_key_mgmt_wpa_ieee8021x(int akm)
 {
@@ -78,7 +79,9 @@ static inline int wpa_key_mgmt_wpa_ieee8021x(int akm)
 			 WPA_KEY_MGMT_FILS_SHA384 |
 			 WPA_KEY_MGMT_FT_FILS_SHA256 |
 			 WPA_KEY_MGMT_FT_FILS_SHA384 |
-			 WPA_KEY_MGMT_IEEE8021X_SHA384));
+			 WPA_KEY_MGMT_IEEE8021X_SHA384 |
+			 WPA_KEY_MGMT_PQC_8021X |
+			 WPA_KEY_MGMT_FT_PQC_8021X));
 }
 
 static inline int wpa_key_mgmt_wpa_psk_no_sae(int akm)
@@ -225,6 +228,16 @@ static inline int wpa_key_mgmt_only_enhanced_open(int akm)
 	return wpa_key_mgmt_enhanced_open(akm) &&
 		!(akm & ~(WPA_KEY_MGMT_OWE |
 			  WPA_KEY_MGMT_EPPKE));
+}
+
+static inline bool wpa_key_mgmt_pqc(int akm)
+{
+	return !!(akm & (WPA_KEY_MGMT_PQC_8021X | WPA_KEY_MGMT_FT_PQC_8021X));
+}
+
+static inline bool sec_prof_pqc(int num)
+{
+	return num >= 16 && num <= 23;
 }
 
 #define WPA_PROTO_WPA BIT(0)

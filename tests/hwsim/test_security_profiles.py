@@ -13,6 +13,7 @@ from wpasupplicant import WpaSupplicant
 from test_suite_b import check_suite_b_192_capa, suite_b_as_params
 from test_ap_ft import ft_params1, ft_params2, run_roams
 from test_eppke import check_eppke_capab
+from test_pasn import start_pasn_ap, check_pasn_ptk
 
 def enable_sta_security_profiles(dev, sec_prof=None):
     try:
@@ -200,7 +201,6 @@ def test_security_profile_1_mixed_sae_ext_sta(dev, apdev):
         # SAE-EXT-KEY STA connecting to AP that supports both EPPKE and SAE-EXT-KEY
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         dev[0].connect("sp1-mixed", psk=passphrase,
                        key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2", beacon_prot="1",
@@ -597,7 +597,6 @@ def test_security_profile_9_sae(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         dev[0].connect("sp9-sae", psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2", beacon_prot="1",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -647,7 +646,6 @@ def test_security_profile_9_11ax_sta(dev, apdev):
         # Disable EHT on this STA to make it 11ax-only
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         dev[0].connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2", beacon_prot="1",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -699,7 +697,6 @@ def test_security_profile_9_sae_ext_with_rsnxe_mask(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         dev[0].connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2", beacon_prot="1",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -763,7 +760,6 @@ def test_security_profile_9_psk2_base_sta_sae_ext_key(dev, apdev):
         # element still carries H2E. The STA reads H2E from the Security
         # Profile element and can connect using either SAE method.
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         # STA uses SAE-EXT-KEY/GCMP-256 via the security profile override.
         # Without the override the BSS would be rejected because the RSNE
         # only advertises WPA-PSK (not SAE-EXT-KEY).
@@ -827,7 +823,6 @@ def test_security_profile_9_sae_base_sta_sae_ext_key(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         # STA uses SAE-EXT-KEY/GCMP-256 via the security profile override.
         # Without the override the BSS would be rejected because the RSNE
         # only advertises SAE (not SAE-EXT-KEY).
@@ -891,7 +886,6 @@ def test_security_profile_9_sae_ccmp_base_sta_sae_ext_key(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         # STA uses SAE-EXT-KEY/GCMP-256 via the security profile override.
         # Without the override the BSS would be rejected because:
         #   - The RSNE only advertises SAE (not SAE-EXT-KEY)
@@ -958,7 +952,6 @@ def test_security_profile_override_akm_cipher_9(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         # STA configured with GCMP-256. The RSNE only has CCMP, so
         # without the security profile override the BSS would be rejected.
         # Our code detects the Security Profile element and augments
@@ -1089,7 +1082,6 @@ def test_security_profile_override_rsnx_capab(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         dev[0].scan_for_bss(bssid, freq=2412)
 
         # Connect using SAE hash-to-element (requires SAE-H2E capability).
@@ -1150,7 +1142,6 @@ def test_security_profile_override_rsn_caps_mfpr(dev, apdev):
     try:
         enable_sta_security_profiles(dev[0], 9)
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
         # STA connects with ieee80211w=2 (MFPR=1). The RSNE has
         # MFPR=0 (ieee80211w=1 on AP), but the security profile mandates
         # MFPR=1. Our code overrides ie.capabilities with MFPC=1/MFPR=1,
@@ -1210,7 +1201,6 @@ def test_rsn_override_with_security_profile_9(dev, apdev):
     try:
         dev[0].set("rsn_overriding", "1")
         dev[0].set("sae_pwe", "2")
-        dev[0].set("sae_groups", "")
 
         # Scan and verify BSS flags reflect the RSNOE
         # (SAE-EXT-KEY visible, not PSK)
@@ -1311,7 +1301,6 @@ def test_rsn_override_three_layer_coexistence(dev, apdev):
         disable_sta_security_profiles(dev[1])
         dev[1].set("rsn_overriding", "1")
         dev[1].set("sae_pwe", "2")
-        dev[1].set("sae_groups", "")
         dev[1].connect(ssid, sae_password=passphrase, key_mgmt="SAE",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1335,7 +1324,6 @@ def test_rsn_override_three_layer_coexistence(dev, apdev):
         # ---- STA 2: Security Profile 9 - SAE-EXT-KEY / GCMP-256 ----
         enable_sta_security_profiles(dev[2], 9)
         dev[2].set("sae_pwe", "2")
-        dev[2].set("sae_groups", "")
         dev[2].connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1428,7 +1416,6 @@ def test_rsn_override_four_layer_coexistence(dev, apdev):
         disable_sta_security_profiles(dev[1])
         dev[1].set("rsn_overriding", "1")
         dev[1].set("sae_pwe", "2")
-        dev[1].set("sae_groups", "")
         dev[1].connect(ssid, sae_password=passphrase, key_mgmt="SAE",
                        ieee80211w="1",
                        pairwise="CCMP GCMP-256", group="GCMP-256",
@@ -1471,7 +1458,6 @@ def test_rsn_override_four_layer_coexistence(dev, apdev):
         wpas.interface_add('wlan5')
         enable_sta_security_profiles(wpas, 9)
         wpas.set("sae_pwe", "2")
-        wpas.set("sae_groups", "")
         wpas.connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                      ieee80211w="2",
                      pairwise="GCMP-256", group="GCMP-256",
@@ -1577,7 +1563,6 @@ def test_rsn_override_eap_sha256_sp9(dev, apdev):
         # ---- STA 2: Security Profile 9 - SAE-EXT-KEY / GCMP-256 ----
         enable_sta_security_profiles(dev[2], 9)
         dev[2].set("sae_pwe", "2")
-        dev[2].set("sae_groups", "")
         dev[2].connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1664,7 +1649,6 @@ def test_rsn_override_psk_owe_sp9(dev, apdev):
         # ---- STA 2: Security Profile 9 - SAE-EXT-KEY / GCMP-256 ----
         enable_sta_security_profiles(dev[2], 9)
         dev[2].set("sae_pwe", "2")
-        dev[2].set("sae_groups", "")
         dev[2].connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1736,7 +1720,6 @@ def test_rsn_override_sae_sp1_eppke(dev, apdev):
         disable_sta_security_profiles(dev[1])
         dev[1].set("rsn_overriding", "1")
         dev[1].set("sae_pwe", "2")
-        dev[1].set("sae_groups", "")
         dev[1].connect(ssid, sae_password=passphrase, key_mgmt="SAE",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1838,7 +1821,6 @@ def test_rsn_override_five_layer_eppke(dev, apdev):
         disable_sta_security_profiles(dev[1])
         dev[1].set("rsn_overriding", "1")
         dev[1].set("sae_pwe", "2")
-        dev[1].set("sae_groups", "")
         dev[1].connect(ssid, sae_password=passphrase, key_mgmt="SAE",
                        ieee80211w="2",
                        pairwise="GCMP-256", group="GCMP-256",
@@ -1873,7 +1855,6 @@ def test_rsn_override_five_layer_eppke(dev, apdev):
         wpas_sae_ext.interface_add('wlan5')
         enable_sta_security_profiles(wpas_sae_ext, 9)
         wpas_sae_ext.set("sae_pwe", "2")
-        wpas_sae_ext.set("sae_groups", "")
         wpas_sae_ext.connect(ssid, psk=passphrase, key_mgmt="SAE-EXT-KEY",
                              ieee80211w="2",
                              pairwise="GCMP-256", group="GCMP-256",
@@ -2359,5 +2340,559 @@ def test_security_profile_9_ap_all_sta_sec_prof(dev, apdev):
         check_security_profile(hapd, dev[0], 9, akm='00-0f-ac-24', auth_alg='3',
                                eht=False)
         hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_0_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 0 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 0)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].set("pasn_groups", "")
+        dev[0].connect("sec-profs", key_mgmt="EPPKE",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 0, akm='00-0f-ac-29', auth_alg='9',
+                               eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_1_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 1 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 1)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].set("pasn_groups", "")
+        dev[0].connect("sec-profs", sae_password="12345678",
+                       key_mgmt="SAE-EXT-KEY EPPKE",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 1, akm='00-0f-ac-24', auth_alg='9',
+                               eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_2_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 2 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 2)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].set("pasn_groups", "")
+        dev[0].connect("sec-profs", sae_password="12345678",
+                       key_mgmt="FT-SAE-EXT-KEY EPPKE",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 2, akm='00-0f-ac-25', auth_alg='9',
+                               eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_3_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 3 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 3)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].connect("sec-profs",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ca.pem",
+                       client_cert="auth_serv/user.pem",
+                       private_key="auth_serv/user.key",
+                       key_mgmt="WPA-EAP-SHA256",
+                       eap_over_auth_frame="1",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 3, akm='00-0f-ac-5', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_4_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 4 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 4)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].connect("sec-profs",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ca.pem",
+                       client_cert="auth_serv/user.pem",
+                       private_key="auth_serv/user.key",
+                       key_mgmt="FT-EAP",
+                       eap_over_auth_frame="1",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 4, akm='00-0f-ac-3', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_5_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 5 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 5)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].connect("sec-profs",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ca.pem",
+                       client_cert="auth_serv/user.pem",
+                       private_key="auth_serv/user.key",
+                       key_mgmt="WPA-EAP-SHA384",
+                       eap_over_auth_frame="1",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 5, akm='00-0f-ac-23', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_6_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 6 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 6)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].connect("sec-profs",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ca.pem",
+                       client_cert="auth_serv/user.pem",
+                       private_key="auth_serv/user.key",
+                       key_mgmt="FT-EAP-SHA384",
+                       eap_over_auth_frame="1",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 6, akm='00-0f-ac-22', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_7_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 7 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 7)
+    hapd = sec_prof_ap_all(apdev, suite_b_192=True)
+
+    try:
+        dev[0].connect("sec-profs",
+                       openssl_ciphers="SUITEB192",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ec2-ca.pem",
+                       client_cert="auth_serv/ec2-user.pem",
+                       private_key="auth_serv/ec2-user.key",
+                       key_mgmt="WPA-EAP-SUITE-B-192",
+                       eap_over_auth_frame="1",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 7, akm='00-0f-ac-12', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_8_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 8 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 8)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].set("pasn_groups", "")
+        dev[0].connect("sec-profs", key_mgmt="OWE",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 8, akm='00-0f-ac-18', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_9_ap_all_sta_key_mgmt(dev, apdev):
+    """Security Profile 9 with STA key_mgmt config"""
+    enable_sta_security_profiles(dev[0], 9)
+    hapd = sec_prof_ap_all(apdev)
+
+    try:
+        dev[0].set("sae_pwe", "2")
+        dev[0].connect("sec-profs", sae_password="12345678",
+                       key_mgmt="SAE-EXT-KEY",
+                       ieee80211w="2", beacon_prot="1", pmksa_privacy="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256",
+                       scan_freq="2412")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 9, akm='00-0f-ac-24', auth_alg='3',
+                               eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_1_wpa3_compat_mode(dev, apdev):
+    """WPA3-Personal Compatibility Mode and Security Profile 1"""
+    check_sae_capab(dev[0])
+    check_eppke_capab(dev[0])
+
+    ssid = "test-sp1-wpa3-compat"
+    params = hostapd.wpa2_params(ssid=ssid,
+                                 passphrase="12345678")
+    params['rsn_override_key_mgmt'] = 'SAE'
+    params['rsn_override_key_mgmt_2'] = 'SAE-EXT-KEY'
+    params['rsn_override_pairwise'] = 'CCMP'
+    params['rsn_override_pairwise_2'] = 'GCMP-256'
+    params['rsn_override_mfp'] = '2'
+    params['rsn_override_mfp_2'] = '2'
+    params['beacon_prot'] = '1'
+    params['sae_groups'] = '19 20'
+    params['sae_require_mfp'] = '1'
+    params['sae_pwe'] = '2'
+    params['assoc_frame_encryption'] = '1'
+    params['pmksa_caching_privacy'] = '1'
+    params['security_profiles'] = '1'
+    params['rsn_override_omit_rsnxe'] = '1'
+    params['ieee80211ax'] = '1'
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    try:
+        logger.info("Security Profile 1 capable STA")
+        enable_sta_security_profiles(dev[0], 1)
+        dev[0].set("rsn_overriding", "1")
+        dev[0].scan_for_bss(bssid, freq=2412)
+        dev[0].set("sae_pwe", "2")
+        dev[0].set("pasn_groups", "")
+        dev[0].connect(ssid, sae_password="12345678", scan_freq="2412",
+                       key_mgmt="EPPKE SAE-EXT-KEY", ieee80211w="2",
+                       pairwise="GCMP-256", pmksa_privacy="1")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 1, akm='00-0f-ac-24',
+                               auth_alg='9', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+        hapd.wait_sta_disconnect()
+
+        logger.info("RSN overriding capable STA without security profiles")
+        disable_sta_security_profiles(dev[0])
+        dev[0].connect(ssid, sae_password="12345678",
+                       pairwise="GCMP-256", key_mgmt="SAE-EXT-KEY",
+                       ieee80211w="2", scan_freq="2412")
+        hapd.wait_sta()
+        sta = hapd.get_sta(dev[0].own_addr())
+        if "security_profile" in sta:
+            raise Exception("Unexpected security profile use")
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+        hapd.wait_sta_disconnect()
+
+        logger.info("RSN overriding uncapable STA using RSNE")
+        dev[0].set("rsn_overriding", "0")
+        dev[0].connect(ssid, psk="12345678",
+                       pairwise="CCMP", key_mgmt="WPA-PSK",
+                       ieee80211w="0", scan_freq="2412")
+        hapd.wait_sta()
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_1_eppke_only_in_sp_rsnxe(dev, apdev):
+    """Security Profile 1 with EPPKE indicated only by the security profile"""
+    check_sae_capab(dev[0])
+    check_eppke_capab(dev[0])
+    enable_sta_security_profiles(dev[0], 1)
+
+    ssid = "test-sp1-sp-rsnxe"
+    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678",
+                                 ieee80211w='2')
+    params['wpa_key_mgmt'] = 'SAE-EXT-KEY'
+    params['rsn_pairwise'] = 'GCMP-256'
+    params['group_cipher'] = 'GCMP-256'
+    params['group_mgmt_cipher'] = 'BIP-GMAC-256'
+    params['beacon_prot'] = '1'
+    params['sae_groups'] = '19 20'
+    params['sae_pwe'] = '2'
+    params['assoc_frame_encryption'] = '1'
+    params['pmksa_caching_privacy'] = '1'
+    params['security_profiles'] = '1'
+    params['ieee80211ax'] = '1'
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    try:
+        dev[0].set("sae_pwe", "2")
+        dev[0].set("pasn_groups", "")
+        dev[0].connect(ssid, sae_password="12345678", scan_freq="2412",
+                       key_mgmt="EPPKE SAE-EXT-KEY", ieee80211w="2",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256", pmksa_privacy="1")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 1, akm='00-0f-ac-24',
+                               auth_alg='9', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_1_omit_rsnxe_kdk(dev, apdev):
+    """Security Profile 1 with RSNXE omitted from the AP and KDK"""
+    wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+    wpas.interface_add("wlan5", drv_params="secure_ltf=1")
+    check_sae_capab(wpas)
+    check_eppke_capab(wpas)
+    enable_sta_security_profiles(wpas, 1)
+
+    ssid = "test-sp1-omit-rsnxe"
+    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678",
+                                 ieee80211w='2')
+    params['wpa_key_mgmt'] = 'SAE-EXT-KEY'
+    params['rsn_pairwise'] = 'GCMP-256'
+    params['group_cipher'] = 'GCMP-256'
+    params['group_mgmt_cipher'] = 'BIP-GMAC-256'
+    params['beacon_prot'] = '1'
+    params['sae_groups'] = '19 20'
+    params['sae_pwe'] = '2'
+    params['assoc_frame_encryption'] = '1'
+    params['pmksa_caching_privacy'] = '1'
+    params['security_profiles'] = '1'
+    params['rsn_override_omit_rsnxe'] = '1'
+    params['ieee80211ax'] = '1'
+    params['driver_params'] = "secure_ltf=1"
+    hapd = start_pasn_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    try:
+        wpas.scan_for_bss(bssid, freq=2412)
+        wpas.set("sae_pwe", "2")
+        wpas.set("sae_groups", "")
+        wpas.set("pasn_groups", "")
+        wpas.connect(ssid, sae_password="12345678", scan_freq="2412",
+                     key_mgmt="EPPKE SAE-EXT-KEY", ieee80211w="2",
+                     pairwise="GCMP-256", group="GCMP-256",
+                     group_mgmt="BIP-GMAC-256", pmksa_privacy="1")
+        hapd.wait_sta()
+        check_security_profile(hapd, wpas, 1, akm='00-0f-ac-24',
+                               auth_alg='9', eht=False)
+        check_pasn_ptk(wpas, hapd, "GCMP-256", clear_keys=False,
+                       require_kdk=True)
+        hwsim_utils.test_connectivity(wpas, hapd)
+    finally:
+        sta_cleanup(wpas)
+
+def test_security_profile_1_wpa3_compat_mode_kdk(dev, apdev):
+    """Security Profile 1 and WPA3-Personal Compatibility Mode with KDK"""
+    wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+    wpas.interface_add("wlan5", drv_params="secure_ltf=1")
+    check_sae_capab(wpas)
+    check_eppke_capab(wpas)
+    enable_sta_security_profiles(wpas, 1)
+
+    ssid = "test-sp1-wpa3-compat-kdk"
+    params = hostapd.wpa2_params(ssid=ssid,
+                                 passphrase="12345678")
+    params['rsn_override_key_mgmt'] = 'SAE'
+    params['rsn_override_key_mgmt_2'] = 'SAE-EXT-KEY'
+    params['rsn_override_pairwise'] = 'CCMP'
+    params['rsn_override_pairwise_2'] = 'GCMP-256'
+    params['rsn_override_mfp'] = '2'
+    params['rsn_override_mfp_2'] = '2'
+    params['beacon_prot'] = '1'
+    params['sae_groups'] = '19 20'
+    params['sae_require_mfp'] = '1'
+    params['sae_pwe'] = '2'
+    params['assoc_frame_encryption'] = '1'
+    params['pmksa_caching_privacy'] = '1'
+    params['security_profiles'] = '1'
+    params['rsn_override_omit_rsnxe'] = '1'
+    params['ieee80211ax'] = '1'
+    params['driver_params'] = "secure_ltf=1"
+    hapd = start_pasn_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    try:
+        wpas.set("rsn_overriding", "1")
+        wpas.scan_for_bss(bssid, freq=2412)
+        wpas.set("sae_pwe", "2")
+        wpas.set("pasn_groups", "")
+        wpas.connect(ssid, sae_password="12345678", scan_freq="2412",
+                   key_mgmt="EPPKE SAE-EXT-KEY", ieee80211w="2",
+                   pairwise="GCMP-256", pmksa_privacy="1")
+        hapd.wait_sta()
+        check_security_profile(hapd, wpas, 1, akm='00-0f-ac-24',
+                               auth_alg='9', eht=False)
+        check_pasn_ptk(wpas, hapd, "GCMP-256", clear_keys=False,
+                       require_kdk=True)
+        hwsim_utils.test_connectivity(wpas, hapd)
+    finally:
+        sta_cleanup(wpas)
+
+def test_security_profile_1_wpa3_compat_mode_rsnxe(dev, apdev):
+    """Security Profile 1 and WPA3-Personal Compatibility Mode with RSNXE"""
+    check_sae_capab(dev[0])
+    check_eppke_capab(dev[0])
+
+    ssid = "test-sp1-wpa3-compat-rsnxe"
+    params = hostapd.wpa2_params(ssid=ssid,
+                                 passphrase="12345678")
+    params['rsn_override_key_mgmt'] = 'SAE'
+    params['rsn_override_key_mgmt_2'] = 'SAE-EXT-KEY'
+    params['rsn_override_pairwise'] = 'CCMP'
+    params['rsn_override_pairwise_2'] = 'GCMP-256'
+    params['rsn_override_mfp'] = '2'
+    params['rsn_override_mfp_2'] = '2'
+    params['beacon_prot'] = '1'
+    params['sae_groups'] = '19 20'
+    params['sae_require_mfp'] = '1'
+    params['sae_pwe'] = '2'
+    params['assoc_frame_encryption'] = '1'
+    params['pmksa_caching_privacy'] = '1'
+    params['security_profiles'] = '1'
+    params['ieee80211ax'] = '1'
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    try:
+        logger.info("Security Profile 1 capable STA")
+        enable_sta_security_profiles(dev[0], 1)
+        dev[0].set("rsn_overriding", "1")
+        dev[0].scan_for_bss(bssid, freq=2412)
+        dev[0].set("sae_pwe", "2")
+        dev[0].set("pasn_groups", "")
+        dev[0].connect(ssid, sae_password="12345678", scan_freq="2412",
+                       key_mgmt="EPPKE SAE-EXT-KEY", ieee80211w="2",
+                       pairwise="GCMP-256", pmksa_privacy="1")
+        hapd.wait_sta()
+        check_security_profile(hapd, dev[0], 1, akm='00-0f-ac-24',
+                               auth_alg='9', eht=False)
+        hwsim_utils.test_connectivity(dev[0], hapd)
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+        hapd.wait_sta_disconnect()
+
+        logger.info("RSN overriding capable STA without security profiles")
+        disable_sta_security_profiles(dev[0])
+        dev[0].connect(ssid, sae_password="12345678",
+                       pairwise="GCMP-256", key_mgmt="SAE-EXT-KEY",
+                       ieee80211w="2", scan_freq="2412")
+        hapd.wait_sta()
+        sta = hapd.get_sta(dev[0].own_addr())
+        if "security_profile" in sta:
+            raise Exception("Unexpected security profile use")
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+        hapd.wait_sta_disconnect()
+
+        logger.info("RSN overriding uncapable STA using RSNE")
+        dev[0].set("rsn_overriding", "0")
+        dev[0].connect(ssid, psk="12345678",
+                       pairwise="CCMP", key_mgmt="WPA-PSK",
+                       ieee80211w="0", scan_freq="2412")
+        hapd.wait_sta()
+    finally:
+        sta_cleanup(dev[0])
+
+# SP 9 (SAE-EXT-KEY) advertised in the Security Profile element while the RSNE
+# carries only a legacy base AKM (legacy SAE or WPA2-PSK). The STA co-lists the
+# base AKM and SAE-EXT-KEY with only the global security-profiles enable (no
+# per-network list) and must upgrade to SAE-EXT-KEY (AKM 24) on SP 9
+# (IEEE P802.11bn/D2.1, Table 9-bb17).
+def _sp9_akminf_ap(apdev, ssid, base_key_mgmt, passphrase):
+    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
+    params["ieee80211ax"] = "1"
+    params["ieee80211be"] = "1"
+    params['wpa_key_mgmt'] = base_key_mgmt    # RSNE base AKM (NOT SAE-EXT-KEY)
+    params['ieee80211w'] = '2'
+    params['rsn_pairwise'] = 'GCMP-256'
+    params['group_cipher'] = 'GCMP-256'
+    params['group_mgmt_cipher'] = 'BIP-GMAC-256'
+    params['beacon_prot'] = '1'
+    params['sae_pwe'] = '2'
+    params['security_profiles'] = '9'
+    try:
+        return hostapd.add_ap(apdev, params)
+    except Exception as e:
+        if isinstance(e, Exception) and \
+           str(e) == "Failed to set hostapd parameter ieee80211be":
+            raise HwsimSkip("EHT not supported")
+        raise
+
+def _verify_sp9_akminf(dev, hapd):
+    status = dev.get_status()
+    if status['key_mgmt'] != 'SAE-EXT-KEY':
+        raise Exception("Unexpected key_mgmt: " + status['key_mgmt'])
+    if status['pairwise_cipher'] != 'GCMP-256':
+        raise Exception("Unexpected pairwise cipher: " + status['pairwise_cipher'])
+    hapd.wait_sta()
+    check_security_profile(hapd, dev, 9, akm='00-0f-ac-24')
+    hwsim_utils.test_connectivity(dev, hapd)
+
+def test_security_profile_9_akm_inference_sae_base(dev, apdev):
+    """Security profile 9: RSNE=SAE, STA configured with SAE + SAE-EXT-KEY but not secprof"""
+    check_sae_capab(dev[0])
+
+    ssid = "sp9-akminf-sae-base"
+    passphrase = "12345678"
+    hapd = _sp9_akminf_ap(apdev[0], ssid, 'SAE', passphrase)
+
+    try:
+        enable_sta_security_profiles(dev[0], 9)
+        dev[0].set("sae_pwe", "2")
+        # STA co-lists legacy SAE AND SAE-EXT-KEY.
+        dev[0].connect(ssid, sae_password=passphrase,
+                       key_mgmt="SAE SAE-EXT-KEY",
+                       ieee80211w="2", beacon_prot="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256", scan_freq="2412")
+        _verify_sp9_akminf(dev[0], hapd)
+    finally:
+        sta_cleanup(dev[0])
+
+def test_security_profile_9_akm_inference_psk_base(dev, apdev):
+    """Security profile 9: RSNE=WPA2-PSK, STA configured with WPA-PSK + SAE-EXT-KEY but no secprof"""
+    check_sae_capab(dev[0])
+
+    ssid = "sp9-akminf-psk-base"
+    passphrase = "12345678"
+    hapd = _sp9_akminf_ap(apdev[0], ssid, 'WPA-PSK', passphrase)
+
+    try:
+        enable_sta_security_profiles(dev[0], 9)
+        dev[0].set("sae_pwe", "2")
+        # STA co-lists WPA-PSK AND SAE-EXT-KEY.
+        dev[0].connect(ssid, psk=passphrase,
+                       key_mgmt="WPA-PSK SAE-EXT-KEY",
+                       ieee80211w="2", beacon_prot="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256", scan_freq="2412")
+        _verify_sp9_akminf(dev[0], hapd)
     finally:
         sta_cleanup(dev[0])

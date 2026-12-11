@@ -36,7 +36,7 @@ def _eht_get_links_bitmap(wpas, name):
         (wpas.get_driver_status_field("phyname"), wpas.ifname, name)
 
     if wpas.cmd_execute(["ls", vfile])[0] != 0:
-        logger_info("%s not supported in mac80211: %s" % (name, vfile))
+        logger.info("%s not supported in mac80211: %s" % (name, vfile))
         return 0
 
     res, out = wpas.cmd_execute(["cat", vfile], shell=True)
@@ -108,9 +108,10 @@ def eht_verify_status(wpas, hapd, freq, bw, is_ht=False, is_vht=False,
     time.sleep(0.1)
     _eht_verify_links(wpas, valid_links, active_links)
 
-def traffic_test(wpas, hapd, success=True, ifname2=None):
+def traffic_test(wpas, hapd, success=True, ifname2=None, check_bcast_dup=False):
     hwsim_utils.test_connectivity(wpas, hapd, success_expected=success,
-                                  ifname2=ifname2)
+                                  ifname2=ifname2,
+                                  check_bcast_dup=check_bcast_dup)
 
 def test_eht_open(dev, apdev):
     """EHT AP with open mode configuration"""
@@ -204,7 +205,6 @@ def test_eht_sae(dev, apdev):
                        pairwise="GCMP-256", group="GCMP-256",
                        group_mgmt="BIP-GMAC-256", scan_freq="2412")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def run_eht_sae_require_eht(dev, hapd):
@@ -232,7 +232,6 @@ def run_eht_sae_require_eht(dev, hapd):
         if "status_code=135" not in ev:
             raise Exception("Unexpected association rejection status: " + ev)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_eht_sae_require_eht(dev, apdev):
@@ -258,7 +257,6 @@ def test_eht_sae_mlo(dev, apdev):
                        pairwise="GCMP-256", group="GCMP-256",
                        group_mgmt="BIP-GMAC-256", scan_freq="2412")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_eht_sae_mlo_tm(dev, apdev):
@@ -285,9 +283,7 @@ def test_eht_sae_mlo_tm(dev, apdev):
                        group_mgmt="AES-128-CMAC", scan_freq="2412",
                        disable_eht="1")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
-        dev[1].set("sae_groups", "")
 
 def test_eht_sae_mlo_anti_clogging_token(dev, apdev):
     """EHT+MLO AP with SAE and anti-clogging token"""
@@ -302,7 +298,6 @@ def test_eht_sae_mlo_anti_clogging_token(dev, apdev):
                        pairwise="GCMP-256", group="GCMP-256",
                        group_mgmt="BIP-GMAC-256", scan_freq="2412")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def eht_mld_enable_ap(iface, link_id, params):
@@ -545,7 +540,7 @@ def _eht_mld_owe_two_links(dev, apdev, second_link_disabled=False,
         traffic_test(wpas, hapd0)
 
         if not second_link_disabled:
-            traffic_test(wpas, hapd1)
+            traffic_test(wpas, hapd1, check_bcast_dup=True)
 
         if only_one_link:
             wpas.set("bssid_filter", "")
@@ -848,7 +843,6 @@ def test_eht_mld_sae_legacy_client(dev, apdev):
         hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
 
         try:
-            dev[0].set("sae_groups", "")
             dev[0].set("sae_pwe", "1")
             dev[0].connect(ssid, sae_password=passphrase, scan_freq="2412",
                            key_mgmt="SAE", ieee80211w="2", beacon_prot="1")
@@ -864,7 +858,6 @@ def test_eht_mld_sae_legacy_client(dev, apdev):
             eht_verify_status(dev[0], hapd0, 2412, 20, is_ht=True)
             traffic_test(dev[0], hapd0)
         finally:
-            dev[0].set("sae_groups", "")
             dev[0].set("sae_pwe", "0")
 
 def test_eht_mld_sae_transition(dev, apdev):
@@ -897,7 +890,6 @@ def test_eht_mld_sae_transition(dev, apdev):
         traffic_test(wpas, hapd0)
         traffic_test(wpas, hapd1)
 
-        dev[0].set("sae_groups", "")
         dev[0].connect(ssid, sae_password=passphrase, scan_freq="2412",
                        key_mgmt="SAE", ieee80211w="2", beacon_prot="1")
         dev[1].connect(ssid, psk=passphrase, scan_freq="2412",
@@ -1680,7 +1672,7 @@ def eht_5ghz_params(channel, chanwidth, ccfs1, ccfs2=0,
     return params
 
 def _test_eht_5ghz(dev, apdev, channel, chanwidth, ccfs1, ccfs2=0,
-                   eht_oper_puncturing_override=None,
+                   punct_bitmap=None,
                    he_ccfs1=None, he_oper_chanwidth=None):
     if he_ccfs1 is None:
         he_ccfs1 = ccfs1
@@ -1693,8 +1685,8 @@ def _test_eht_5ghz(dev, apdev, channel, chanwidth, ccfs1, ccfs2=0,
         params['ssid'] = 'eht'
 
 
-        if eht_oper_puncturing_override:
-            params['eht_oper_puncturing_override'] = eht_oper_puncturing_override
+        if punct_bitmap:
+            params['punct_bitmap'] = punct_bitmap
 
         freq = 5000 + channel * 5
         bw = "20"
@@ -1709,8 +1701,8 @@ def _test_eht_5ghz(dev, apdev, channel, chanwidth, ccfs1, ccfs2=0,
         eht_verify_wifi_version(dev[0])
         hwsim_utils.test_connectivity(dev[0], hapd)
 
-        if eht_oper_puncturing_override:
-            hapd.set("eht_oper_puncturing_override", "0x0")
+        if punct_bitmap:
+            hapd.set("punct_bitmap", "0")
             hapd.request("UPDATE_BEACON")
             time.sleep(1)
     finally:
@@ -1739,28 +1731,28 @@ def test_eht_5ghz_80mhz_2(dev, apdev):
     """EHT with 80 MHz channel width on 5 GHz - primary=149"""
     _test_eht_5ghz(dev, apdev, 149, 1, 155, 0)
 
-def test_eht_5ghz_80mhz_puncturing_override_1(dev, apdev):
-    """EHT with 80 MHz channel width on 5 GHz - primary=36 - puncturing override (2nd)"""
+def test_eht_5ghz_80mhz_puncturing_1(dev, apdev):
+    """EHT with 80 MHz channel width on 5 GHz - primary=36 - puncturing (2nd)"""
 
     # The 2nd 20 MHz is punctured
     _test_eht_5ghz(dev, apdev, 36, 1, 42, 0,
-                   eht_oper_puncturing_override="0x0002",
+                   punct_bitmap="0x0002",
                    he_ccfs1=36, he_oper_chanwidth=0)
 
-def test_eht_5ghz_80mhz_puncturing_override_2(dev, apdev):
-    """EHT with 80 MHz channel width on 5 GHz - primary=149 - puncturing override (3rd)"""
+def test_eht_5ghz_80mhz_puncturing_2(dev, apdev):
+    """EHT with 80 MHz channel width on 5 GHz - primary=149 - puncturing (3rd)"""
 
     # The 3rd 20 MHz is punctured
     _test_eht_5ghz(dev, apdev, 149, 1, 155, 0,
-                   eht_oper_puncturing_override="0x0004",
+                   punct_bitmap="0x0004",
                    he_ccfs1=151, he_oper_chanwidth=0)
 
-def test_eht_5ghz_80mhz_puncturing_override_3(dev, apdev):
-    """EHT with 80 MHz channel width on 5 GHz - primary=149 - puncturing override (4th)"""
+def test_eht_5ghz_80mhz_puncturing_3(dev, apdev):
+    """EHT with 80 MHz channel width on 5 GHz - primary=149 - puncturing (4th)"""
 
     # The 4th 20 MHz is punctured
     _test_eht_5ghz(dev, apdev, 149, 1, 155, 0,
-                   eht_oper_puncturing_override="0x0008",
+                   punct_bitmap="0x0008",
                    he_ccfs1=151, he_oper_chanwidth=0)
 
 def test_eht_5ghz_80p80mhz(dev, apdev):
@@ -1818,7 +1810,6 @@ def _test_eht_6ghz(dev, apdev, channel, op_class, ccfs1, stop=True):
             raise Exception("STATUS did not indicate ieee80211be=1")
 
         dev[0].set("sae_pwe", "1")
-        dev[0].set("sae_groups", "")
 
         freq = 5950 + channel * 5
         bw = _6ghz_op_class_to_bw(op_class)
@@ -2226,7 +2217,6 @@ def test_eht_mld_legacy_stas(dev, apdev):
         hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
 
         for i in range(3):
-            dev[i].set("sae_groups", "")
             dev[i].connect(ssid, sae_password=password, scan_freq="2412",
                            key_mgmt="SAE", ieee80211w="2", disable_eht="1")
         hapd0.wait_sta()
@@ -2958,7 +2948,6 @@ def test_eht_mld_no_common_key_mgmt(dev, apdev):
         hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
 
         scan_freq = "2412 2437"
-        wpas.set("sae_groups", "")
         wpas.connect(ssid, psk=passphrase, scan_freq=scan_freq,
                      key_mgmt="SAE SAE-EXT-KEY", sae_pwe='1', ieee80211w='2')
 
@@ -3209,7 +3198,6 @@ def test_eht_mld_and_autogo(dev, apdev):
 
 def eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid, password,
                                          valid_links=3, bssid=None):
-    wpas.set("sae_groups", "")
     wpas.connect(ssid, sae_password=password, scan_freq="2412 2437",
                  key_mgmt="SAE", ieee80211w="2", beacon_prot="1",
                  bssid=bssid)
@@ -3296,3 +3284,189 @@ def test_eht_mld_preferred_bssid(dev, apdev):
                                                  bssid=unknown_bssid)
         except:
             logger.info(f"Connection failed as expected with unknown bssid: {unknown_bssid}")
+
+
+def run_eht_mld_notif_disassoc(dev, apdev, trigger_on_assoc_link=False):
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        ssid = "mld_ap_sae_two_link"
+        passphrase = 'qwertyuiop'
+        params = eht_mld_ap_wpa2_params(ssid, passphrase, key_mgmt="SAE",
+                                        mfp="2", pwe='1')
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+        params['channel'] = '6'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+        wpas.set("sae_pwe", "1")
+        wpas.connect(ssid, sae_password=passphrase, scan_freq="2412 2437",
+                     key_mgmt="SAE", ieee80211w="2", beacon_prot="1")
+        sta_addr = wpas.own_addr()
+
+        for hapd, name in ((hapd0, "hapd0 (non-assoc)"),
+                           (hapd1, "hapd1 (assoc)")):
+            if "FAIL" in hapd.request("STA " + sta_addr):
+                raise Exception("STA not present on %s before NOTIF_DISASSOC" % name)
+
+        # Suppress STA disconnect/reconnect handling so we can observe the
+        # effect of NOTIF_DISASSOC cleanly without a race with wpa_supplicant.
+        hapd0.set("ext_mgmt_frame_handling", "1")
+        hapd1.set("ext_mgmt_frame_handling", "1")
+        wpas.set("ext_mgmt_frame_handling", "1")
+
+        trigger_hapd = hapd1 if trigger_on_assoc_link else hapd0
+        link_desc = "hapd1 (assoc link)" if trigger_on_assoc_link else "hapd0 (non-assoc link)"
+        logger.info("Sending NOTIF_DISASSOC on %s..." % link_desc)
+        trigger_hapd.request("NOTIF_DISASSOC " + sta_addr)
+
+        # Give eloop a moment to process the removal.
+        time.sleep(0.3)
+
+        hapd0.set("ext_mgmt_frame_handling", "0")
+        hapd1.set("ext_mgmt_frame_handling", "0")
+        wpas.set("ext_mgmt_frame_handling", "0")
+
+        if trigger_on_assoc_link:
+            if "FAIL" not in hapd0.request("STA " + sta_addr):
+                raise Exception("STA still present on hapd0 (non-assoc link) after NOTIF_DISASSOC on assoc link -- MLD link teardown did not remove non-assoc link STA")
+            if "FAIL" not in hapd1.request("STA " + sta_addr):
+                raise Exception("STA still present on hapd1 (assoc link) after NOTIF_DISASSOC")
+            logger.info("Both link STAs removed after NOTIF_DISASSOC on assoc link")
+        else:
+            if "FAIL" not in hapd0.request("STA " + sta_addr):
+                raise Exception("STA still present on hapd0 (non-assoc link) after NOTIF_DISASSOC")
+            if "FAIL" not in hapd1.request("STA " + sta_addr):
+                raise Exception("STA still present on hapd1 (assoc link) after NOTIF_DISASSOC on non-assoc link -- MLD link teardown did not remove assoc link STA")
+            logger.info("Both link STAs removed after NOTIF_DISASSOC on non-assoc link")
+
+def test_eht_mld_notif_disassoc_nonassoc_link(dev, apdev):
+    """EHT MLD: NOTIF_DISASSOC on non-assoc link tears down all MLD link STAs"""
+    run_eht_mld_notif_disassoc(dev, apdev)
+
+def test_eht_mld_notif_disassoc_assoc_link(dev, apdev):
+    """EHT MLD: NOTIF_DISASSOC on assoc link tears down all MLD link STAs"""
+    run_eht_mld_notif_disassoc(dev, apdev, trigger_on_assoc_link=True)
+
+def run_eht_mld_notif_disassoc_nonmld_sta(dev, apdev):
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface):
+
+        ssid = "mld_ap_psk_two_link"
+        passphrase = 'qwertyuiop'
+        params = eht_mld_ap_wpa2_params(ssid, passphrase, mfp="1")
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+        params['channel'] = '6'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+        # Connect as a legacy (non-MLD) STA -- scan both link channels.
+        dev[0].connect(ssid, psk=passphrase, scan_freq="2412 2437",
+                       key_mgmt="WPA-PSK-SHA256")
+        sta_addr = dev[0].own_addr()
+        logger.info("non-ML STA connected: %s" % sta_addr)
+
+        # Find which link the non-ML STA associated on.
+        connected_hapd = None
+        other_hapd = None
+        for hapd, name in ((hapd0, "hapd0 ch=1"), (hapd1, "hapd1 ch=6")):
+            if "FAIL" not in hapd.request("STA " + sta_addr):
+                logger.info("non-ML STA present on %s" % name)
+                if connected_hapd is None:
+                    connected_hapd = hapd
+                else:
+                    # Non-ML STA should appear on exactly one link.
+                    raise Exception("Non-ML STA unexpectedly present on both links")
+            else:
+                other_hapd = hapd
+
+        if connected_hapd is None:
+            raise Exception("Non-ML STA not found on any link after connect")
+
+        hapd0.set("ext_mgmt_frame_handling", "1")
+        hapd1.set("ext_mgmt_frame_handling", "1")
+        dev[0].set("ext_mgmt_frame_handling", "1")
+
+        logger.info("Sending NOTIF_DISASSOC on connected link (%s)..." %
+                    ("hapd0" if connected_hapd is hapd0 else "hapd1"))
+        connected_hapd.request("NOTIF_DISASSOC " + sta_addr)
+
+        # Allow time for eloop to process; a crash (uninitialized assoc_hapd)
+        # would surface here as a hostapd abort.
+        time.sleep(0.3)
+
+        hapd0.set("ext_mgmt_frame_handling", "0")
+        hapd1.set("ext_mgmt_frame_handling", "0")
+        dev[0].set("ext_mgmt_frame_handling", "0")
+
+        if "FAIL" not in connected_hapd.request("STA " + sta_addr):
+            raise Exception("Non-ML STA still present on connected link after NOTIF_DISASSOC")
+
+        # Other link should never have had the non-ML STA.
+        if other_hapd and "FAIL" not in other_hapd.request("STA " + sta_addr):
+            raise Exception("Non-ML STA unexpectedly present on other link after NOTIF_DISASSOC")
+
+        logger.info("Non-ML STA removed cleanly after NOTIF_DISASSOC on ML VAP")
+
+def test_eht_mld_notif_disassoc_nonmld_sta(dev, apdev):
+    """EHT MLD: NOTIF_DISASSOC for a non-ML STA associated on an ML VAP"""
+    run_eht_mld_notif_disassoc_nonmld_sta(dev, apdev)
+
+def run_eht_mld_notif_disassoc_hapd_sta_mismatch(dev, apdev):
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        ssid = "mld_ap_sae_two_link"
+        passphrase = 'qwertyuiop'
+        params = eht_mld_ap_wpa2_params(ssid, passphrase, key_mgmt="SAE",
+                                        mfp="2", pwe='1')
+        # hapd0 (ch1): short inactivity to trigger ap_free_sta without teardown
+        params["ap_max_inactivity"] = "2"
+        params["skip_inactivity_poll"] = "1"
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+        # hapd1 (ch6): long inactivity so orphaned sta_B stays on this link
+        params['channel'] = '6'
+        params["ap_max_inactivity"] = "100"
+        params["skip_inactivity_poll"] = "0"
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+        wpas.set("sae_pwe", "1")
+        wpas.connect(ssid, sae_password=passphrase, scan_freq="2412 2437",
+                     key_mgmt="SAE", ieee80211w="2", beacon_prot="1")
+        sta_addr = wpas.own_addr()
+
+        for hapd, link in ((hapd0, "hapd0"), (hapd1, "hapd1")):
+            if "FAIL" in hapd.request("STA " + sta_addr):
+                raise Exception("STA not present on %s before test" % link)
+
+        # Block Deauth processing; STA disconnects (stops all traffic).
+        hapd0.set("ext_mgmt_frame_handling", "1")
+        hapd1.set("ext_mgmt_frame_handling", "1")
+        wpas.request("DISCONNECT")
+        wpas.wait_disconnected(timeout=5)
+        wpas.set("ext_mgmt_frame_handling", "1")
+
+        logger.info("STEP 1: waiting for hapd0 inactivity (t=2s)...")
+        ev0 = hapd0.wait_event(["AP-STA-DISCONNECTED"], timeout=15)
+        if ev0 is None:
+            raise Exception("AP-STA-DISCONNECTED not seen on hapd0")
+        logger.info("hapd0: %s" % ev0.strip())
+
+        time.sleep(3)
+
+        logger.info("Injecting NOTIF_DISASSOC on hapd0 (simulates probe no-ACK)...")
+        hapd0.request("NOTIF_DISASSOC " + sta_addr)
+
+        # Give time for double-free to crash hostapd (async via eloop)
+        time.sleep(0.5)
+
+        hapd0.set("ext_mgmt_frame_handling", "0")
+        hapd1.set("ext_mgmt_frame_handling", "0")
+        wpas.set("ext_mgmt_frame_handling", "0")
+
+def test_eht_mld_notif_disassoc_hapd_sta_mismatch(dev, apdev):
+    """EHT MLD: NOTIF_DISASSOC hapd/sta mismatch causing double-free"""
+    run_eht_mld_notif_disassoc_hapd_sta_mismatch(dev, apdev)

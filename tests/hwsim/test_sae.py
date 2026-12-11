@@ -19,7 +19,32 @@ import hwsim_utils
 import hostapd
 from wpasupplicant import WpaSupplicant
 from utils import *
-from test_ap_psk import find_wpas_process, read_process_memory, verify_not_present, get_key_locations
+from test_ap_psk import find_wpas_process, read_process_memory, verify_not_present, get_key_locations, recv_eapol, build_eapol_key_1_4, build_eapol, send_eapol, pmk_to_ptk, aes_wrap, pad_key_data, build_eapol_key_3_4
+
+def ext_rx_mgmt(dev, stype, txt):
+    for i in range(0, 10):
+        req = dev.mgmt_rx()
+        if req is None:
+            raise Exception("MGMT RX wait timed out (%s)" % txt)
+        if req['subtype'] == stype:
+            return req
+
+    raise Exception("Authentication frame (%s) not received" % txt)
+
+def ext_tx_mgmt(dev, req, payload):
+    dev.dump_monitor()
+    resp = {}
+    resp['fc'] = req['fc']
+    resp['da'] = req['sa']
+    resp['sa'] = req['da']
+    resp['bssid'] = req['bssid']
+    resp['payload'] = payload
+    dev.mgmt_tx(resp)
+    ev = dev.wait_event(["MGMT-TX-STATUS"], timeout=5)
+    if ev is None:
+        raise Exception("Management frame TX status not reported")
+    if "stype=11 ok=1" not in ev:
+        raise Exception("Unexpected management frame TX status: " + ev)
 
 @remote_compatible
 def test_sae(dev, apdev):
@@ -33,7 +58,6 @@ def test_sae(dev, apdev):
     if key_mgmt.split(' ')[0] != "SAE":
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
-    dev[0].request("SET sae_groups ")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         scan_freq="2412")
     hapd.wait_sta()
@@ -72,7 +96,7 @@ def test_sae_password_ecc(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
 
     for i in range(10):
         password = "12345678-" + str(i)
@@ -92,7 +116,7 @@ def test_sae_password_ffc(dev, apdev):
     params['sae_groups'] = '15'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 15")
+    dev[0].set("sae_groups", "15")
 
     for i in range(10):
         password = "12345678-" + str(i)
@@ -123,7 +147,6 @@ def run_sae_pmksa_caching(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
     ev = hapd.wait_event(["AP-STA-CONNECTED"], timeout=5)
@@ -153,9 +176,29 @@ def test_sae_pmksa_caching_disabled(dev, apdev):
     params['disable_pmksa_caching'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
+    ev = hapd.wait_event(["AP-STA-CONNECTED"], timeout=5)
+    if ev is None:
+        raise Exception("No connection event received from hostapd")
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].request("RECONNECT")
+    dev[0].wait_connected(timeout=15, error="Reconnect timed out")
+    if dev[0].get_status_field('sae_group') != '19':
+            raise Exception("Expected default SAE group not used")
+
+@remote_compatible
+def test_sae_pmksa_caching_disabled_sta(dev, apdev):
+    """SAE and PMKSA caching disabled on STA"""
+    check_sae_capab(dev[0])
+    params = hostapd.wpa2_params(ssid="test-sae",
+                                 passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE'
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
+                   disable_pmksa_caching="1", scan_freq="2412")
     ev = hapd.wait_event(["AP-STA-CONNECTED"], timeout=5)
     if ev is None:
         raise Exception("No connection event received from hostapd")
@@ -189,7 +232,7 @@ def test_sae_groups(dev, apdev):
 
     for g in groups:
         logger.info("Testing SAE group " + g)
-        dev[0].request("SET sae_groups " + g)
+        dev[0].set("sae_groups", g)
         id = dev[0].connect("test-sae-groups", psk="12345678", key_mgmt="SAE",
                             scan_freq="2412", wait_connect=False)
         if int(g) in heavy_groups:
@@ -236,7 +279,7 @@ def test_sae_group_nego(dev, apdev):
     params['sae_groups'] = '19'
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 25 20 19")
+    dev[0].set("sae_groups", "25 20 19")
     dev[0].connect("test-sae-group-nego", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
     if dev[0].get_status_field('sae_group') != '19':
@@ -252,7 +295,6 @@ def test_sae_group_nego_no_match(dev, apdev):
     params['sae_groups'] = '0'
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae-group-nego", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-SSID-TEMP-DISABLED"], timeout=10)
@@ -270,8 +312,6 @@ def test_sae_anti_clogging(dev, apdev):
     params['sae_anti_clogging_threshold'] = '1'
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
-    dev[1].request("SET sae_groups ")
     id = {}
     for i in range(0, 2):
         dev[i].scan(freq="2412")
@@ -292,7 +332,6 @@ def test_sae_forced_anti_clogging(dev, apdev):
     hostapd.add_ap(apdev[0], params)
     dev[2].connect("test-sae", psk="12345678", scan_freq="2412")
     for i in range(0, 2):
-        dev[i].request("SET sae_groups ")
         dev[i].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
 
@@ -307,7 +346,6 @@ def test_sae_mixed(dev, apdev):
 
     dev[2].connect("test-sae", psk="12345678", scan_freq="2412")
     for i in range(0, 2):
-        dev[i].request("SET sae_groups ")
         dev[i].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
     sta0 = hapd.get_sta(dev[0].own_addr())
@@ -345,7 +383,6 @@ def test_sae_mixed_diff_passwords(dev, apdev):
     dev[0].dump_monitor()
 
     logger.info("Valid WPA3-Personal password")
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="password", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412")
     dev[0].request("REMOVE_NETWORK all")
@@ -397,7 +434,6 @@ def test_sae_mixed_diff_passwords_dynamic(dev, apdev, params):
     dev[0].wait_disconnected()
 
     logger.info("Invalid WPA3-Personal password")
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
@@ -410,7 +446,6 @@ def test_sae_mixed_diff_passwords_dynamic(dev, apdev, params):
     dev[0].dump_monitor()
 
     logger.info("Invalid WPA3-Personal password(2)")
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="passphrase2", key_mgmt="SAE",
                    ieee80211w="2", scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
@@ -430,7 +465,6 @@ def test_sae_mixed_diff_passwords_dynamic(dev, apdev, params):
     dev[0].wait_disconnected()
 
     logger.info("Invalid WPA3-Personal password[1]")
-    dev[1].set("sae_groups", "")
     dev[1].connect("test-sae", psk="password", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412", wait_connect=False)
     ev = dev[1].wait_event(["CTRL-EVENT-CONNECTED",
@@ -444,7 +478,6 @@ def test_sae_mixed_diff_passwords_dynamic(dev, apdev, params):
 
     logger.info("Valid WPA3-Personal passphrase[1]")
     hapd.set("sae_password", "password1|mac=" + dev[1].own_addr())
-    dev[1].set("sae_groups", "")
     dev[1].connect("test-sae", psk="password1", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412")
     dev[1].request("REMOVE_NETWORK all")
@@ -457,7 +490,6 @@ def test_sae_and_psk(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE WPA-PSK",
                    scan_freq="2412")
 
@@ -467,7 +499,6 @@ def test_sae_and_psk2(dev, apdev):
     params = hostapd.wpa2_params(ssid="test-psk", passphrase="12345678")
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-psk", psk="12345678", key_mgmt="SAE WPA-PSK",
                    scan_freq="2412")
 
@@ -480,7 +511,6 @@ def test_sae_and_psk_disable_sae(dev, apdev):
     params['sae_require_mfp'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="1", scan_freq="2412")
     hapd.disable()
@@ -506,7 +536,6 @@ def test_sae_wpa3_roam(dev, apdev):
     params = hostapd.wpa2_params(ssid="test", passphrase="12345678")
     hapd1 = hostapd.add_ap(apdev[1], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="1", scan_freq="2412")
     bssid = dev[0].get_status_field('bssid')
@@ -557,12 +586,10 @@ def test_sae_mixed_mfp(dev, apdev):
     params['sae_require_mfp'] = '1'
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412")
     dev[0].dump_monitor()
 
-    dev[1].request("SET sae_groups ")
     dev[1].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="0",
                    scan_freq="2412", wait_connect=False)
     ev = dev[1].wait_event(["CTRL-EVENT-CONNECTED",
@@ -596,7 +623,6 @@ def _test_sae_mixed_check_mfp(dev, apdev):
     hostapd.add_ap(apdev[1], params)
 
     dev[0].set("sae_check_mfp", "0")
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="0", scan_freq="2412")
     dev[0].dump_monitor()
@@ -606,7 +632,6 @@ def _test_sae_mixed_check_mfp(dev, apdev):
 
     # Confirm SAE is used when sae_check_mfp is not set for non-PMF AP.
     dev[2].set("sae_check_mfp", "0")
-    dev[2].set("sae_groups", "")
     dev[2].connect("test-sae-no-mfp", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="1", scan_freq="2412")
     status = dev[2].get_status()
@@ -616,7 +641,6 @@ def _test_sae_mixed_check_mfp(dev, apdev):
 
     # Confirm SAE is not used with the PMF disabled network configuration.
     dev[1].set("sae_check_mfp", "1")
-    dev[1].set("sae_groups", "")
     dev[1].connect("test-sae", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="0", scan_freq="2412")
     status = dev[1].get_status()
@@ -629,7 +653,6 @@ def _test_sae_mixed_check_mfp(dev, apdev):
 
     # Confirm SAE is not used connecting to PMF disabled AP.
     dev[1].set("sae_check_mfp", "1")
-    dev[1].set("sae_groups", "")
     dev[1].connect("test-sae-no-mfp", psk="12345678", key_mgmt="SAE WPA-PSK",
                    ieee80211w="1", scan_freq="2412")
     status = dev[1].get_status()
@@ -654,7 +677,6 @@ def test_sae_and_psk_transition_disable(dev, apdev):
     params['transition_disable'] = '0x01'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE WPA-PSK",
                         ieee80211w="1", scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["TRANSITION-DISABLE"], timeout=15)
@@ -690,11 +712,9 @@ def test_sae_mfp(dev, apdev):
     params["ieee80211w"] = "1"
     hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412")
 
-    dev[1].request("SET sae_groups ")
     dev[1].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="0",
                    scan_freq="2412")
 
@@ -707,7 +727,6 @@ def test_sae_missing_password(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     id = dev[0].connect("test-sae",
                         raw_psk="46b4a73b8a951ad53ebd2e0afdb9c5483257edd4c21d12b7710759da70945858",
                         key_mgmt="SAE", scan_freq="2412", wait_connect=False)
@@ -726,7 +745,6 @@ def test_sae_key_lifetime_in_memory(dev, apdev, params):
 
     pid = find_wpas_process(dev[0])
 
-    dev[0].request("SET sae_groups ")
     id = dev[0].connect("test-sae", psk=password, key_mgmt="SAE",
                         scan_freq="2412")
 
@@ -849,13 +867,13 @@ def test_sae_oom_wpas(dev, apdev):
     params['sae_groups'] = '19 25 26 20'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 20")
+    dev[0].set("sae_groups", "20")
     with alloc_fail(dev[0], 1, "sae_set_group"):
         dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
         dev[0].request("REMOVE_NETWORK all")
 
-    dev[0].request("SET sae_groups ")
+    dev[0].set("sae_groups", "")
     with alloc_fail(dev[0], 2, "sae_set_group"):
         dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
@@ -894,7 +912,7 @@ def test_sae_proto_ecc(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
 
     tests = [("Confirm mismatch",
               "1300" + "033d3635b39666ed427fd4a3e7d37acec2810afeaf1687f746a14163ff0e6d03" + "559cb8928db4ce4e3cbd6555e837591995e5ebe503ef36b503d9ca519d63728dd3c7c676b8e8081831b6bc3a64bdf136061a7de175e17d1965bfa41983ed02f8",
@@ -937,45 +955,16 @@ def test_sae_proto_ecc(dev, apdev):
                        scan_freq="2412", wait_connect=False)
 
         logger.info("Commit")
-        for i in range(0, 10):
-            req = hapd.mgmt_rx()
-            if req is None:
-                raise Exception("MGMT RX wait timed out (commit)")
-            if req['subtype'] == 11:
-                break
-            req = None
-        if not req:
-            raise Exception("Authentication frame (commit) not received")
+        req = ext_rx_mgmt(hapd, 11, "commit")
 
-        hapd.dump_monitor()
-        resp = {}
-        resp['fc'] = req['fc']
-        resp['da'] = req['sa']
-        resp['sa'] = req['da']
-        resp['bssid'] = req['bssid']
-        resp['payload'] = binascii.unhexlify("030001000000" + commit)
-        hapd.mgmt_tx(resp)
+        payload = binascii.unhexlify("030001000000" + commit)
+        ext_tx_mgmt(hapd, req, payload)
 
         if confirm:
             logger.info("Confirm")
-            for i in range(0, 10):
-                req = hapd.mgmt_rx()
-                if req is None:
-                    raise Exception("MGMT RX wait timed out (confirm)")
-                if req['subtype'] == 11:
-                    break
-                req = None
-            if not req:
-                raise Exception("Authentication frame (confirm) not received")
-
-            hapd.dump_monitor()
-            resp = {}
-            resp['fc'] = req['fc']
-            resp['da'] = req['sa']
-            resp['sa'] = req['da']
-            resp['bssid'] = req['bssid']
-            resp['payload'] = binascii.unhexlify("030002000000" + confirm)
-            hapd.mgmt_tx(resp)
+            req = ext_rx_mgmt(hapd, 11, "confirm")
+            payload = binascii.unhexlify("030002000000" + confirm)
+            ext_tx_mgmt(hapd, req, payload)
 
         time.sleep(0.1)
         dev[0].request("REMOVE_NETWORK all")
@@ -992,7 +981,7 @@ def test_sae_proto_ffc(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 2")
+    dev[0].set("sae_groups", "2")
 
     tests = [("Confirm mismatch",
               "0200" + "0c70519d874e3e4930a917cc5e17ea7a26028211159f217bab28b8d6c56691805e49f03249b2c6e22c7c9f86b30e04ccad2deedd5e5108ae07b737c00001c59cd0eb08b1dfc7f1b06a1542e2b6601a963c066e0c65940983a03917ae57a101ce84b5cbbc76ff33ebb990aac2e54aa0f0ab6ec0a58113d927683502b2cb2347d2" + "a8c00117493cdffa5dd671e934bc9cb1a69f39e25e9dd9cd9afd3aea2441a0f5491211c7ba50a753563f9ce943b043557cb71193b28e86ed9544f4289c471bf91b70af5c018cf4663e004165b0fd0bc1d8f3f78adf42eee92bcbc55246fd3ee9f107ab965dc7d4986f23eb71d616ebfe6bfe0a6c1ac5dc1718acee17c9a17486",
@@ -1017,45 +1006,16 @@ def test_sae_proto_ffc(dev, apdev):
                        scan_freq="2412", wait_connect=False)
 
         logger.info("Commit")
-        for i in range(0, 10):
-            req = hapd.mgmt_rx()
-            if req is None:
-                raise Exception("MGMT RX wait timed out (commit)")
-            if req['subtype'] == 11:
-                break
-            req = None
-        if not req:
-            raise Exception("Authentication frame (commit) not received")
+        req = ext_rx_mgmt(hapd, 11, "commit")
 
-        hapd.dump_monitor()
-        resp = {}
-        resp['fc'] = req['fc']
-        resp['da'] = req['sa']
-        resp['sa'] = req['da']
-        resp['bssid'] = req['bssid']
-        resp['payload'] = binascii.unhexlify("030001000000" + commit)
-        hapd.mgmt_tx(resp)
+        payload = binascii.unhexlify("030001000000" + commit)
+        ext_tx_mgmt(hapd, req, payload)
 
         if confirm:
             logger.info("Confirm")
-            for i in range(0, 10):
-                req = hapd.mgmt_rx()
-                if req is None:
-                    raise Exception("MGMT RX wait timed out (confirm)")
-                if req['subtype'] == 11:
-                    break
-                req = None
-            if not req:
-                raise Exception("Authentication frame (confirm) not received")
-
-            hapd.dump_monitor()
-            resp = {}
-            resp['fc'] = req['fc']
-            resp['da'] = req['sa']
-            resp['sa'] = req['da']
-            resp['bssid'] = req['bssid']
-            resp['payload'] = binascii.unhexlify("030002000000" + confirm)
-            hapd.mgmt_tx(resp)
+            req = ext_rx_mgmt(hapd, 11, "confirm")
+            payload = binascii.unhexlify("030002000000" + confirm)
+            ext_tx_mgmt(hapd, req, payload)
 
         time.sleep(0.1)
         dev[0].request("REMOVE_NETWORK all")
@@ -1072,7 +1032,7 @@ def test_sae_proto_commit_delayed(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
 
     dev[0].scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
@@ -1080,15 +1040,7 @@ def test_sae_proto_commit_delayed(dev, apdev):
                    scan_freq="2412", wait_connect=False)
 
     logger.info("Commit")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
+    req = ext_rx_mgmt(hapd, 11, "commit")
 
     hapd.dump_monitor()
     time.sleep(2.5)
@@ -1114,15 +1066,7 @@ def test_sae_proto_commit_delayed(dev, apdev):
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
 
     logger.info("Association Request")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (AssocReq)")
-        if req['subtype'] == 0:
-            break
-        req = None
-    if not req:
-        raise Exception("Association Request frame not received")
+    req = ext_rx_mgmt(hapd, 0, "AssocReq")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
@@ -1148,7 +1092,7 @@ def test_sae_proto_commit_replay(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
 
     dev[0].scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
@@ -1156,15 +1100,7 @@ def test_sae_proto_commit_replay(dev, apdev):
                    scan_freq="2412", wait_connect=False)
 
     logger.info("Commit")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
+    req = ext_rx_mgmt(hapd, 11, "commit")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
@@ -1191,15 +1127,7 @@ def test_sae_proto_commit_replay(dev, apdev):
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
 
     logger.info("Association Request")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (AssocReq)")
-        if req['subtype'] == 0:
-            break
-        req = None
-    if not req:
-        raise Exception("Association Request frame not received")
+    req = ext_rx_mgmt(hapd, 0, "AssocReq")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
@@ -1231,7 +1159,7 @@ def test_sae_proto_confirm_replay(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
 
     dev[0].scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
@@ -1239,29 +1167,13 @@ def test_sae_proto_confirm_replay(dev, apdev):
                    scan_freq="2412", wait_connect=False)
 
     logger.info("Commit")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
+    req = ext_rx_mgmt(hapd, 11, "commit")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
 
     logger.info("Confirm")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (confirm)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (confirm) not received")
+    req = ext_rx_mgmt(hapd, 11, "confirm")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
@@ -1270,15 +1182,7 @@ def test_sae_proto_confirm_replay(dev, apdev):
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
 
     logger.info("Association Request")
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (AssocReq)")
-        if req['subtype'] == 0:
-            break
-        req = None
-    if not req:
-        raise Exception("Association Request frame not received")
+    req = ext_rx_mgmt(hapd, 0, "AssocReq")
 
     hapd.dump_monitor()
     hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
@@ -1453,7 +1357,7 @@ def test_sae_no_ffc_by_default(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 15 16")
+    dev[0].set("sae_groups", "15 16")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", scan_freq="2412",
                    wait_connect=False)
     ev = dev[0].wait_event(["SME: Trying to authenticate"], timeout=3)
@@ -1475,28 +1379,13 @@ def sae_reflection_attack(apdev, dev, group):
     dev.scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
 
-    dev.request("SET sae_groups %d" % group)
+    dev.set("sae_groups", "%d" % group)
     dev.connect("test-sae", psk="reflection-attack", key_mgmt="SAE",
                 scan_freq="2412", wait_connect=False)
 
     # Commit
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame not received")
-
-    resp = {}
-    resp['fc'] = req['fc']
-    resp['da'] = req['sa']
-    resp['sa'] = req['da']
-    resp['bssid'] = req['bssid']
-    resp['payload'] = req['payload']
-    hapd.mgmt_tx(resp)
+    req = ext_rx_mgmt(hapd, 11, "commit")
+    ext_tx_mgmt(hapd, req, req['payload'])
 
     # Confirm
     req = hapd.mgmt_rx(timeout=0.5)
@@ -1524,7 +1413,7 @@ def sae_reflection_attack_internal(apdev, dev, group):
     bssid = apdev['bssid']
 
     dev.scan_for_bss(bssid, freq=2412)
-    dev.request("SET sae_groups %d" % group)
+    dev.set("sae_groups", "%d" % group)
     dev.connect("test-sae", psk="reflection-attack", key_mgmt="SAE",
                 scan_freq="2412", wait_connect=False)
     ev = dev.wait_event(["SME: Trying to authenticate"], timeout=10)
@@ -1553,7 +1442,6 @@ def test_sae_commit_override(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     params['sae_commit_override'] = '13ffbad00d215867a7c5ff37d87bb9bdb7cb116e520f71e8d7a794ca2606d537ddc6c099c40e7a25372b80a8fd443cd7dd222c8ea21b8ef372d4b3e316c26a73fd999cc79ad483eb826e7b3893ea332da68fa13224bcdeb4fb18b0584dd100a2c514'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED"], timeout=1)
@@ -1568,7 +1456,6 @@ def test_sae_commit_override2(dev, apdev):
                                  passphrase="12345678")
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].set('sae_commit_override', '13ffbad00d215867a7c5ff37d87bb9bdb7cb116e520f71e8d7a794ca2606d537ddc6c099c40e7a25372b80a8fd443cd7dd222c8ea21b8ef372d4b3e316c26a73fd999cc79ad483eb826e7b3893ea332da68fa13224bcdeb4fb18b0584dd100a2c514')
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
@@ -1584,7 +1471,6 @@ def test_sae_commit_invalid_scalar_element_ap(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     params['sae_commit_override'] = '1300' + 96*'00'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED"], timeout=1)
@@ -1599,7 +1485,6 @@ def test_sae_commit_invalid_element_ap(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     params['sae_commit_override'] = '1300' + 31*'00' + '02' + 64*'00'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED"], timeout=1)
@@ -1613,7 +1498,6 @@ def test_sae_commit_invalid_scalar_element_sta(dev, apdev):
                                  passphrase="12345678")
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].set('sae_commit_override', '1300' + 96*'00')
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
@@ -1628,7 +1512,6 @@ def test_sae_commit_invalid_element_sta(dev, apdev):
                                  passphrase="12345678")
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].request("SET sae_groups ")
     dev[0].set('sae_commit_override', '1300' + 31*'00' + '02' + 64*'00')
     dev[0].connect("test-sae", psk="test-sae", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
@@ -1649,28 +1532,13 @@ def test_sae_anti_clogging_proto(dev, apdev):
     dev[0].scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="anti-cloggign", key_mgmt="SAE",
                    scan_freq="2412", wait_connect=False)
 
     # Commit
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame not received")
-
-    resp = {}
-    resp['fc'] = req['fc']
-    resp['da'] = req['sa']
-    resp['sa'] = req['da']
-    resp['bssid'] = req['bssid']
-    resp['payload'] = binascii.unhexlify("030001004c00" + "ffff00")
-    hapd.mgmt_tx(resp)
+    req = ext_rx_mgmt(hapd, 11, "commit")
+    payload = binascii.unhexlify("030001004c00" + "ffff00")
+    ext_tx_mgmt(hapd, req, payload)
 
     # Confirm (not received due to DH group being rejected)
     req = hapd.mgmt_rx(timeout=0.5)
@@ -1686,7 +1554,6 @@ def test_sae_no_random(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     tests = [(1, "os_get_random;sae_derive_pwe_ecc")]
     for count, func in tests:
         with fail_test(dev[0], count, func):
@@ -1704,7 +1571,7 @@ def test_sae_pwe_failure(dev, apdev):
     params['sae_groups'] = '19 15'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
     with fail_test(dev[0], 1, "hmac_sha256_vector;sae_derive_pwe_ecc"):
         dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
@@ -1716,14 +1583,14 @@ def test_sae_pwe_failure(dev, apdev):
         dev[0].request("REMOVE_NETWORK all")
         dev[0].wait_disconnected()
 
-    dev[0].request("SET sae_groups 15")
+    dev[0].set("sae_groups", "15")
     with fail_test(dev[0], 1, "hmac_sha256_vector;sae_derive_pwe_ffc"):
         dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
         dev[0].request("REMOVE_NETWORK all")
         dev[0].wait_disconnected()
 
-    dev[0].request("SET sae_groups 15")
+    dev[0].set("sae_groups", "15")
     with fail_test(dev[0], 1, "sae_test_pwd_seed_ffc"):
         dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                        scan_freq="2412")
@@ -1744,7 +1611,7 @@ def test_sae_bignum_failure(dev, apdev):
     params['sae_groups'] = '19 15 22'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
     tests = [(1, "crypto_bignum_init_set;dragonfly_get_rand_1_to_p_1"),
              (1, "crypto_bignum_init;dragonfly_is_quadratic_residue_blind"),
              (1, "crypto_bignum_mulmod;dragonfly_is_quadratic_residue_blind"),
@@ -1780,7 +1647,7 @@ def test_sae_bignum_failure(dev, apdev):
             dev[0].dump_monitor()
             hapd.dump_monitor()
 
-    dev[0].request("SET sae_groups 15")
+    dev[0].set("sae_groups", "15")
     tests = [(1, "crypto_bignum_init_set;sae_set_group"),
              (2, "crypto_bignum_init_set;sae_set_group"),
              (1, "crypto_bignum_init;sae_derive_commit"),
@@ -1818,7 +1685,7 @@ def test_sae_bignum_failure_unsafe_group(dev, apdev):
     params['sae_groups'] = '22'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups 22")
+    dev[0].set("sae_groups", "22")
     tests = [(1, "crypto_bignum_init_set;sae_test_pwd_seed_ffc"),
              (1, "crypto_bignum_sub;sae_test_pwd_seed_ffc"),
              (1, "crypto_bignum_div;sae_test_pwd_seed_ffc")]
@@ -1845,7 +1712,7 @@ def test_sae_invalid_anti_clogging_token_req(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = apdev[0]['bssid']
 
-    dev[0].request("SET sae_groups 19")
+    dev[0].set("sae_groups", "19")
     dev[0].scan_for_bss(bssid, freq=2412)
     hapd.set("ext_mgmt_frame_handling", "1")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
@@ -1855,58 +1722,18 @@ def test_sae_invalid_anti_clogging_token_req(dev, apdev):
         raise Exception("No authentication attempt seen (1)")
     dev[0].dump_monitor()
 
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
-
-    hapd.dump_monitor()
-    resp = {}
-    resp['fc'] = req['fc']
-    resp['da'] = req['sa']
-    resp['sa'] = req['da']
-    resp['bssid'] = req['bssid']
-    resp['payload'] = binascii.unhexlify("030001004c0013")
-    hapd.mgmt_tx(resp)
-    ev = hapd.wait_event(["MGMT-TX-STATUS"], timeout=5)
-    if ev is None:
-        raise Exception("Management frame TX status not reported (1)")
-    if "stype=11 ok=1" not in ev:
-        raise Exception("Unexpected management frame TX status (1): " + ev)
+    req = ext_rx_mgmt(hapd, 11, "commit")
+    payload = binascii.unhexlify("030001004c0013")
+    ext_tx_mgmt(hapd, req, payload)
 
     ev = dev[0].wait_event(["SME: Trying to authenticate"])
     if ev is None:
         raise Exception("No authentication attempt seen (2)")
     dev[0].dump_monitor()
 
-    for i in range(0, 10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit) (2)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received (2)")
-
-    hapd.dump_monitor()
-    resp = {}
-    resp['fc'] = req['fc']
-    resp['da'] = req['sa']
-    resp['sa'] = req['da']
-    resp['bssid'] = req['bssid']
-    resp['payload'] = binascii.unhexlify("030001000100")
-    hapd.mgmt_tx(resp)
-    ev = hapd.wait_event(["MGMT-TX-STATUS"], timeout=5)
-    if ev is None:
-        raise Exception("Management frame TX status not reported (1)")
-    if "stype=11 ok=1" not in ev:
-        raise Exception("Unexpected management frame TX status (1): " + ev)
+    req = ext_rx_mgmt(hapd, 11, "commit (2)")
+    payload = binascii.unhexlify("030001000100")
+    ext_tx_mgmt(hapd, req, payload)
 
     ev = dev[0].wait_event(["SME: Trying to authenticate"])
     if ev is None:
@@ -1924,11 +1751,9 @@ def test_sae_password(dev, apdev):
     params['sae_password'] = "sae-password"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="sae-password", key_mgmt="SAE",
                    scan_freq="2412")
     dev[1].connect("test-sae", psk="12345678", scan_freq="2412")
-    dev[2].request("SET sae_groups ")
     dev[2].connect("test-sae", sae_password="sae-password", key_mgmt="SAE",
                    scan_freq="2412")
 
@@ -1939,7 +1764,6 @@ def test_sae_password_dynamic(dev, apdev):
     params['sae_pwe'] = "1"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     try:
         dev[0].set("sae_pwe", "1")
         dev[0].connect("test-sae", sae_password="password", key_mgmt="SAE",
@@ -1960,7 +1784,6 @@ def test_sae_password_short(dev, apdev):
     params['sae_password'] = "secret"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", sae_password="secret", key_mgmt="SAE",
                    scan_freq="2412")
 
@@ -1972,7 +1795,6 @@ def test_sae_password_long(dev, apdev):
     params['sae_password'] = 100*"A"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", sae_password=100*"A", key_mgmt="SAE",
                    scan_freq="2412")
 
@@ -1988,7 +1810,6 @@ def test_sae_password_multiple(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     for i in range(3):
-        dev[i].set("sae_groups", "")
         dev[i].connect("test-sae", sae_password=passwords[i], key_mgmt="SAE",
                        ieee80211w="2", scan_freq="2412")
 
@@ -2034,7 +1855,6 @@ def test_sae_password_multiple_vlan(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     for i in range(3):
-        dev[i].set("sae_groups", "")
         dev[i].connect("test-sae", sae_password=passwords[i][0], key_mgmt="SAE",
                        ieee80211w="2", scan_freq="2412")
         ev = hapd.wait_sta(addr=dev[i].own_addr())
@@ -2101,6 +1921,73 @@ def test_sae_password_multiple_vlan(dev, apdev):
         if vlanid != passwords[i][1]:
             raise Exception("Unexpected VLANID for dev[%d]: %s" % (i, ev))
 
+def sae_password_multiple_vlan_ap(apdev, passwords):
+    pw = ['%s|vlanid=%d' % (x[0], x[1]) for x in passwords]
+    params = hostapd.wpa3_params(ssid="test-sae", password=pw)
+    params['sae_track_password'] = "10"
+    params['dynamic_vlan'] = '1'
+    return hostapd.add_ap(apdev[0], params)
+
+def sae_sta_vlanid(hapd, addr):
+    ev = hapd.wait_sta(addr=addr)
+    for val in ev.split():
+        if val.startswith("vlanid="):
+            return int(val.split('=')[1])
+    return 0
+
+def test_sae_password_multiple_change(dev, apdev):
+    """SAE with multiple default password entries and STA changing password"""
+    check_sae_capab(dev[0])
+    passwords = [("owner", 1), ("guest", 2)]
+    hapd = sae_password_multiple_vlan_ap(apdev, passwords)
+    addr = dev[0].own_addr()
+
+    for password, vlan in [("owner", 1), ("guest", 2), ("owner", 1)]:
+        dev[0].connect("test-sae", sae_password=password, key_mgmt="SAE",
+                       ieee80211w="2", scan_freq="2412", timeout=20)
+        vlanid = sae_sta_vlanid(hapd, addr)
+        if vlanid != vlan:
+            raise Exception("Unexpected VLAN ID %d with password %s" %
+                            (vlanid, password))
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+        dev[0].dump_monitor()
+        hapd.dump_monitor()
+
+def test_sae_password_multiple_wrong_vlan(dev, apdev):
+    """SAE with multiple default password entries and VLAN after wrong password"""
+    check_sae_capab(dev[0])
+    check_sae_capab(dev[1])
+    passwords = [("owner", 1), ("guest", 2)]
+    hapd = sae_password_multiple_vlan_ap(apdev, passwords)
+
+    # Each STA fails with all passwords and then corrects its password
+    # without leaving the AP, so that the AP still has the SAE state of the
+    # failed attempts. One STA moves on to the password that the AP tried
+    # first and the other one to the password that the AP tried last.
+    for i in range(len(passwords)):
+        password, vlan = passwords[i]
+        id = dev[i].connect("test-sae", sae_password="wrong", key_mgmt="SAE",
+                            ieee80211w="2", scan_freq="2412",
+                            wait_connect=False)
+        for j in range(len(passwords)):
+            ev = dev[i].wait_event(["CTRL-EVENT-AUTH-REJECT",
+                                    "CTRL-EVENT-CONNECTED"], timeout=15)
+            if ev is None:
+                raise Exception("Wrong password not rejected")
+            if "CTRL-EVENT-CONNECTED" in ev:
+                raise Exception("Unexpected connection with wrong password")
+
+        dev[i].set_network_quoted(id, "sae_password", password)
+        dev[i].select_network(id)
+        dev[i].wait_connected(timeout=20,
+                              error="No connection with password " + password)
+        vlanid = sae_sta_vlanid(hapd, dev[i].own_addr())
+        if vlanid != vlan:
+            raise Exception("Unexpected VLAN ID %d with password %s" %
+                            (vlanid, password))
+        hapd.dump_monitor()
+
 def test_sae_connect_cmd(dev, apdev):
     """SAE with connect command"""
     wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
@@ -2110,7 +1997,6 @@ def test_sae_connect_cmd(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    wpas.request("SET sae_groups ")
     wpas.connect("test-sae", psk="12345678", key_mgmt="SAE",
                  scan_freq="2412", wait_connect=False)
     # mac80211_hwsim does not support SAE offload, so accept both a successful
@@ -2134,7 +2020,7 @@ def run_sae_password_id(dev, apdev, groups=None):
                               'another secret|mac=ff:ff:ff:ff:ff:ff|id=' + 29*'A']
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups " + groups)
+    dev[0].set("sae_groups", groups)
     dev[0].connect("test-sae", sae_password="secret", sae_password_id="pw id",
                    key_mgmt="SAE", scan_freq="2412")
     dev[0].request("REMOVE_NETWORK all")
@@ -2177,7 +2063,6 @@ def test_sae_password_id_only(dev, apdev):
     params['sae_password'] = 'secret|id=pw id'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", sae_password="secret", sae_password_id="pw id",
                    key_mgmt="SAE", scan_freq="2412")
 
@@ -2190,7 +2075,6 @@ def test_sae_password_id_pwe_looping(dev, apdev):
     params['sae_pwe'] = "3"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     try:
         dev[0].set("sae_pwe", "3")
         dev[0].connect("test-sae", sae_password="secret",
@@ -2212,7 +2096,6 @@ def test_sae_password_id_pwe_check_ap(dev, apdev):
     params['sae_password'] = 'secret|id=pw id'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     try:
         dev[0].set("sae_pwe", "3")
         dev[0].connect("test-sae", sae_password="secret",
@@ -2234,7 +2117,6 @@ def test_sae_password_id_pwe_check_sta(dev, apdev):
     params['sae_password'] = 'secret|id=pw id'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", sae_password="secret",
                    sae_password_id="pw id",
                    key_mgmt="SAE", scan_freq="2412", wait_connect=False)
@@ -2252,7 +2134,6 @@ def test_sae_forced_anti_clogging_pw_id(dev, apdev):
     params['sae_password'] = 'secret|id=' + 29*'A'
     hostapd.add_ap(apdev[0], params)
     for i in range(0, 2):
-        dev[i].request("SET sae_groups ")
         dev[i].connect("test-sae", sae_password="secret",
                        sae_password_id=29*'A', key_mgmt="SAE", scan_freq="2412")
 
@@ -2265,7 +2146,6 @@ def test_sae_reauth(dev, apdev):
     params["ieee80211w"] = "2"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         ieee80211w="2", scan_freq="2412")
 
@@ -2352,9 +2232,9 @@ def run_sae_anti_clogging_during_attack(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     dev[0].scan_for_bss(hapd.own_addr(), freq=2412)
-    dev[0].request("SET sae_groups 21")
+    dev[0].set("sae_groups", "21")
     dev[1].scan_for_bss(hapd.own_addr(), freq=2412)
-    dev[1].request("SET sae_groups 21")
+    dev[1].set("sae_groups", "21")
 
     sock = start_monitor(apdev[1]["ifname"])
     radiotap = radiotap_build()
@@ -2444,8 +2324,6 @@ def test_sae_sync(dev, apdev):
 
     # TODO: More complete dot11RSNASAESync testing. For now, this is really only
     # checking that sae_sync config parameter is accepted.
-    dev[0].request("SET sae_groups ")
-    dev[1].request("SET sae_groups ")
     id = {}
     for i in range(0, 2):
         dev[i].scan(freq="2412")
@@ -2464,7 +2342,6 @@ def test_sae_confirm_immediate(dev, apdev):
     params['sae_confirm_immediate'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", scan_freq="2412")
 
 def test_sae_confirm_immediate2(dev, apdev):
@@ -2475,7 +2352,6 @@ def test_sae_confirm_immediate2(dev, apdev):
     params['sae_confirm_immediate'] = '2'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", scan_freq="2412")
 
 def test_sae_pwe_group_19(dev, apdev):
@@ -2569,7 +2445,6 @@ def run_sae_pwe_group(dev, apdev, group):
         check_sae_pwe_group(dev[0], group, 1)
         check_sae_pwe_group(dev[0], group, 2)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def check_sae_pwe_group(dev, group, sae_pwe, check_ssid=False):
@@ -2590,7 +2465,6 @@ def test_sae_pwe_h2e_only_ap(dev, apdev):
         check_sae_pwe_group(dev[0], 19, 1, check_ssid=True)
         check_sae_pwe_group(dev[0], 19, 2, check_ssid=True)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
     dev[0].connect("sae-pwe", psk="12345678", key_mgmt="SAE", scan_freq="2412",
@@ -2625,7 +2499,6 @@ def test_sae_pwe_loop_only_ap(dev, apdev):
         if ev is None:
             raise Exception("No indication of mismatching network seen")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_pwe_both(dev, apdev):
@@ -2634,11 +2507,9 @@ def test_sae_pwe_both(dev, apdev):
     check_sae_capab(dev[1])
     hapd = start_sae_pwe_ap(apdev[0], 19, 2, pmf=True)
     try:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "1")
         dev[0].connect("sae-pwe", psk="12345678", key_mgmt="SAE",
                        ieee80211w="2", scan_freq="2412")
-        dev[1].set("sae_groups", "")
         dev[1].connect("sae-pwe", psk="12345678", key_mgmt="SAE",
                        ieee80211w="2", scan_freq="2412")
         if dev[0].get_status_field("sae_h2e") != "1":
@@ -2646,9 +2517,7 @@ def test_sae_pwe_both(dev, apdev):
         if dev[1].get_status_field("sae_h2e") != "0":
             raise Exception("SAE H2E was used on dev[1]")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
-        dev[1].set("sae_groups", "")
 
     dev[0].connect("sae-pwe", psk="12345678", key_mgmt="SAE", scan_freq="2412",
                    wait_connect=False)
@@ -2678,7 +2547,6 @@ def test_sae_h2e_rejected_groups(dev, apdev):
         if val != "21 20":
             raise Exception("Unexpected sae_rejected_groups value: " + val)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rejected_groups_diff_ap(dev, apdev):
@@ -2713,7 +2581,6 @@ def test_sae_h2e_rejected_groups_diff_ap(dev, apdev):
         if val != "21":
             raise Exception("Unexpected sae_rejected_groups value: " + val)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rejected_groups_unexpected(dev, apdev):
@@ -2738,7 +2605,6 @@ def test_sae_h2e_rejected_groups_unexpected(dev, apdev):
         if "CTRL-EVENT-CONNECTED" in ev:
             raise Exception("Unexpected connection")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rejected_groups_invalid(dev, apdev):
@@ -2756,7 +2622,6 @@ def test_sae_h2e_rejected_groups_invalid(dev, apdev):
         dev[0].set("sae_pwe", "1")
         run_sae_h2e_rejected_groups_invalid(dev[0], hapd)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def run_sae_h2e_rejected_groups_invalid(dev, hapd):
@@ -2769,15 +2634,7 @@ def run_sae_h2e_rejected_groups_invalid(dev, hapd):
                 scan_freq="2412", wait_connect=False)
 
     logger.info("Commit (group 20)")
-    for i in range(10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
+    req = ext_rx_mgmt(hapd, 11, "commit")
     group, = struct.unpack('<H', req['payload'][6:8])
     if group != 20:
         raise Exception("Unexpected group %d in SAE Commit" % group)
@@ -2794,15 +2651,7 @@ def run_sae_h2e_rejected_groups_invalid(dev, hapd):
     hapd.mgmt_tx(resp)
 
     logger.info("Commit (group 19)")
-    for i in range(10):
-        req = hapd.mgmt_rx()
-        if req is None:
-            raise Exception("MGMT RX wait timed out (commit)")
-        if req['subtype'] == 11:
-            break
-        req = None
-    if not req:
-        raise Exception("Authentication frame (commit) not received")
+    req = ext_rx_mgmt(hapd, 11, "commit")
     group, = struct.unpack('<H', req['payload'][6:8])
     if group != 19:
         raise Exception("Unexpected group %d in SAE Commit" % group)
@@ -2841,13 +2690,11 @@ def test_sae_h2e_password_id(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     try:
-        dev[0].request("SET sae_groups ")
         dev[0].set("sae_pwe", "1")
         dev[0].connect("test-sae", sae_password="secret",
                        sae_password_id="pw id",
                        key_mgmt="SAE", scan_freq="2412")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_pwe_in_psk_ap(dev, apdev):
@@ -2868,7 +2715,6 @@ def test_sae_auth_restart(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     try:
-        dev[0].request("SET sae_groups ")
         for pwe in [1, 0, 1]:
             dev[0].set("sae_pwe", str(pwe))
             dev[0].connect("test-sae", sae_password="secret",
@@ -2884,13 +2730,11 @@ def test_sae_auth_restart(dev, apdev):
             dev[0].dump_monitor()
             hapd.set("ext_mgmt_frame_handling", "0")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_rsne_mismatch(dev, apdev):
     """SAE and RSNE mismatch in EAPOL-Key msg 2/4"""
     check_sae_capab(dev[0])
-    dev[0].set("sae_groups", "")
 
     params = hostapd.wpa2_params(ssid="sae-pwe", passphrase="12345678")
     params['wpa_key_mgmt'] = 'SAE'
@@ -2949,7 +2793,6 @@ def test_sae_h2e_rsnxe_mismatch(dev, apdev):
                 raise Exception("Unexpected connection")
             dev[0].dump_monitor()
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rsnxe_mismatch_retries(dev, apdev):
@@ -2985,7 +2828,6 @@ def test_sae_h2e_rsnxe_mismatch_retries(dev, apdev):
 
         dev[0].dump_monitor()
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rsnxe_mismatch_assoc(dev, apdev):
@@ -3015,7 +2857,6 @@ def test_sae_h2e_rsnxe_mismatch_assoc(dev, apdev):
                 raise Exception("Unexpected connection")
             dev[0].dump_monitor()
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_h2e_rsnxe_mismatch_ap(dev, apdev):
@@ -3053,7 +2894,6 @@ def run_sae_h2e_rsnxe_mismatch_ap(dev, apdev, rsnxe):
         if "CTRL-EVENT-DISCONNECTED" not in ev:
             raise Exception("Unexpected connection")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_forced_anti_clogging_h2e(dev, apdev):
@@ -3068,7 +2908,6 @@ def test_sae_forced_anti_clogging_h2e(dev, apdev):
     dev[2].connect("test-sae", psk="12345678", scan_freq="2412")
     try:
         for i in range(2):
-            dev[i].request("SET sae_groups ")
             dev[i].set("sae_pwe", "1")
             dev[i].connect("test-sae", psk="12345678", key_mgmt="SAE",
                            scan_freq="2412")
@@ -3088,7 +2927,6 @@ def test_sae_forced_anti_clogging_h2e_loop(dev, apdev):
     dev[2].connect("test-sae", psk="12345678", scan_freq="2412")
     try:
         for i in range(2):
-            dev[i].request("SET sae_groups ")
             dev[i].set("sae_pwe", "2")
             dev[i].connect("test-sae", psk="12345678", key_mgmt="SAE",
                            scan_freq="2412")
@@ -3106,7 +2944,6 @@ def test_sae_okc(dev, apdev):
     bssid = hapd.own_addr()
 
     dev[0].flush_scan_cache()
-    dev[0].set("sae_groups", "")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         okc=True, scan_freq="2412")
     dev[0].dump_monitor()
@@ -3139,7 +2976,6 @@ def test_sae_okc_sta_only(dev, apdev):
     bssid = hapd.own_addr()
 
     dev[0].flush_scan_cache()
-    dev[0].set("sae_groups", "")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         okc=True, scan_freq="2412")
     dev[0].dump_monitor()
@@ -3167,7 +3003,6 @@ def test_sae_okc_pmk_lifetime(dev, apdev):
     bssid = hapd.own_addr()
 
     dev[0].flush_scan_cache()
-    dev[0].set("sae_groups", "")
     dev[0].set("dot11RSNAConfigPMKLifetime", "10")
     dev[0].set("dot11RSNAConfigPMKReauthThreshold", "30")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
@@ -3196,7 +3031,6 @@ def test_sae_pmk_lifetime(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
     bssid = hapd.own_addr()
 
-    dev[0].set("sae_groups", "")
     dev[0].set("dot11RSNAConfigPMKLifetime", "10")
     dev[0].set("dot11RSNAConfigPMKReauthThreshold", "50")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
@@ -3255,7 +3089,6 @@ def test_sae_and_psk_multiple_passwords(dev, apdev, params):
     params['wpa_psk_file'] = psk_file
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", sae_password="passphrase0",
                    key_mgmt="SAE", scan_freq="2412")
     dev[0].request("REMOVE_NETWORK all")
@@ -3265,7 +3098,6 @@ def test_sae_and_psk_multiple_passwords(dev, apdev, params):
     dev[0].request("REMOVE_NETWORK all")
     dev[0].wait_disconnected()
 
-    dev[1].set("sae_groups", "")
     dev[1].connect("test-sae", sae_password="passphrase1",
                    key_mgmt="SAE", scan_freq="2412")
     dev[1].request("REMOVE_NETWORK all")
@@ -3286,7 +3118,6 @@ def test_sae_pmf_roam(dev, apdev):
     bssid = hapd.own_addr()
 
     dev[0].flush_scan_cache()
-    dev[0].set("sae_groups", "")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         ieee80211w="2", scan_freq="2412")
     dev[0].dump_monitor()
@@ -3313,7 +3144,6 @@ def test_sae_ocv_pmk(dev, apdev):
     params['ocv'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ocv="1",
                         ieee80211w="2", scan_freq="2412")
     hapd.wait_sta()
@@ -3336,7 +3166,6 @@ def test_sae_ocv_pmk_failure(dev, apdev):
     params['ocv'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].set("oci_freq_override_eapol", "2462")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ocv="1",
                         ieee80211w="2", scan_freq="2412", wait_connect=False)
@@ -3376,7 +3205,6 @@ def test_sae_reject(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     params['max_num_sta'] = '0'
     hapd = hostapd.add_ap(apdev[0], params)
-    dev[0].set("sae_groups", "")
     id = dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                         scan_freq="2412", wait_connect=False)
     if not dev[0].wait_event(["CTRL-EVENT-AUTH-REJECT"], timeout=10):
@@ -3535,7 +3363,6 @@ def run_sae_ext_key_h2e_rejected_group(dev, apdev, ap_groups, sta_groups,
         if val != rejected_groups:
             raise Exception("Unexpected sae_rejected_groups value: " + val)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_pref_ap_wrong_password(dev, apdev):
@@ -3552,7 +3379,6 @@ def test_sae_pref_ap_wrong_password(dev, apdev):
     dev[0].scan_for_bss(hapd.own_addr(), freq=2412)
     dev[0].scan_for_bss(hapd2.own_addr(), freq=2412)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", sae_password="correct", key_mgmt="SAE",
                    ieee80211w="2", scan_freq="2412")
 
@@ -3565,7 +3391,6 @@ def test_sae_pref_ap_wrong_password2(dev, apdev):
 
     dev[0].scan_for_bss(hapd2.own_addr(), freq=2412)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", sae_password="correct", key_mgmt="SAE",
                    ieee80211w="2", scan_freq="2412", wait_connect=False)
     ev = dev[0].wait_event(["CTRL-EVENT-SSID-TEMP-DISABLED"], timeout=30)
@@ -3595,15 +3420,12 @@ def test_sae_password_file(dev, apdev):
         params['sae_password_file'] = fn
         hapd = hostapd.add_ap(apdev[0], params)
 
-        dev[0].set("sae_groups", "")
         dev[0].connect("test-sae", sae_password="pw1", sae_password_id="id1",
                        key_mgmt="SAE", scan_freq="2412")
 
-        dev[1].set("sae_groups", "")
         dev[1].connect("test-sae", sae_password="pw2", sae_password_id="id2",
                        key_mgmt="SAE", scan_freq="2412")
 
-        dev[2].set("sae_groups", "")
         dev[2].connect("test-sae", sae_password="pw3", sae_password_id="id3",
                        key_mgmt="SAE", scan_freq="2412")
     finally:
@@ -3618,7 +3440,6 @@ def test_sae_ssid_protection(dev, apdev):
     params['ssid_protection'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    ssid_protection="1",
                    scan_freq="2412", wait_connect=False)
@@ -3639,7 +3460,6 @@ def test_sae_eapol_key_reserved_random(dev, apdev):
     params['eapol_key_reserved_random'] = '1'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
 
@@ -3650,7 +3470,6 @@ def test_sae_eapol_key_2_reserved_key_info(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     dev[0].set("eapol_2_key_info_set_mask", "c000")
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE", ieee80211w="2",
                    scan_freq="2412")
 
@@ -3665,7 +3484,6 @@ def test_sae_long_rsnxe(dev, apdev):
     params['rsnxe_override'] = rsnxe
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].set("rsnxe_override_assoc", rsnxe)
     dev[0].set("rsnxe_override_eapol", rsnxe)
     try:
@@ -3675,7 +3493,6 @@ def test_sae_long_rsnxe(dev, apdev):
         if dev[0].get_status_field("sae_h2e") != "1":
             raise Exception("SAE H2E was not used")
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_dump_beacon(dev, apdev):
@@ -3684,7 +3501,6 @@ def test_sae_dump_beacon(dev, apdev):
     params = hostapd.wpa3_params(ssid="test-sae", password="12345678")
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", sae_password="12345678", key_mgmt="SAE",
                    ieee80211w="2", scan_freq="2412")
     hapd.wait_sta()
@@ -3704,7 +3520,6 @@ def test_sae_inactivity_timeout(dev, apdev):
     params['skip_inactivity_poll'] = "-1"
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", sae_password="12345678", key_mgmt="SAE",
                    ieee80211w="2", scan_freq="2412")
     hapd.wait_sta()
@@ -3727,7 +3542,6 @@ def test_sae_password_id_change(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     try:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "1")
         dev[0].connect("test-sae", sae_password="secret",
                        sae_password_id="pw id",
@@ -3745,7 +3559,6 @@ def test_sae_password_id_change(dev, apdev):
             dev[0].wait_connected()
             dev[0].dump_monitor()
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_password_id_change_ap_reject(dev, apdev):
@@ -3761,7 +3574,6 @@ def test_sae_password_id_change_ap_reject(dev, apdev):
     hapd = hostapd.add_ap(apdev[0], params)
 
     try:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "1")
         dev[0].connect("test-sae", sae_password="secret",
                        sae_password_id="pw id",
@@ -3783,7 +3595,6 @@ def test_sae_password_id_change_ap_reject(dev, apdev):
         dev[0].wait_connected()
         dev[0].dump_monitor()
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_sae_password_id_change_config_file(dev, apdev, params):
@@ -3804,7 +3615,6 @@ def test_sae_password_id_change_config_file(dev, apdev, params):
     params['sae_password'] = 'secret|id=pw id'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    wpas.set("sae_groups", "")
     wpas.set("sae_pwe", "1")
     wpas.connect("test-sae", sae_password="secret",
                    sae_password_id="pw id",
@@ -3825,7 +3635,6 @@ def test_sae_pmksa_caching_ap_lost_entry(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
     dev[0].request("DISCONNECT")
@@ -3834,6 +3643,63 @@ def test_sae_pmksa_caching_ap_lost_entry(dev, apdev):
     hapd.request("PMKSA_FLUSH");
     dev[0].request("RECONNECT")
     dev[0].wait_connected(timeout=15, error="Reconnect timed out")
+
+def test_sae_pmksa_caching_reject_preserves_other_ap(dev, apdev):
+    """SAE PMKSA rejection preserves another AP's cached key"""
+    check_sae_capab(dev[0])
+    params = hostapd.wpa2_params(ssid="test-sae", passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE'
+
+    # Full SAE with AP1 caches a PMKSA for AP1
+    hapd0 = hostapd.add_ap(apdev[0], params)
+    bssid0 = hapd0.own_addr()
+    dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
+                   scan_freq="2412")
+    pmksa0 = dev[0].get_pmksa(bssid0)
+    if pmksa0 is None:
+        raise Exception("Missing PMKSA entry for AP1")
+
+    # Full SAE with AP2 caches a second PMKSA, for AP2
+    hapd1 = hostapd.add_ap(apdev[1], params)
+    bssid1 = hapd1.own_addr()
+    dev[0].scan_for_bss(bssid1, freq="2412")
+    dev[0].roam(bssid1)
+    pmksa1 = dev[0].get_pmksa(bssid1)
+    if pmksa1 is None:
+        raise Exception("Missing PMKSA entry for AP2")
+
+    # AP1 drops its PMKSA, so the STA's AP1 PMKID becomes stale
+    if "OK" not in hapd0.request("PMKSA_FLUSH"):
+        raise Exception("AP1 PMKSA_FLUSH failed")
+
+    # PMKSA caching back to AP1 is rejected with status 53 (invalid PMKID)
+    dev[0].dump_monitor()
+    if "OK" not in dev[0].request("ROAM " + bssid0):
+        raise Exception("ROAM to AP1 failed")
+    ev = dev[0].wait_event(["CTRL-EVENT-ASSOC-REJECT"], timeout=10)
+    if ev is None or "status_code=53" not in ev:
+        raise Exception(f"Expected invalid PMKID rejection: {ev}")
+
+    # Full SAE fallback reconnects to AP1 with a new PMKSA
+    dev[0].wait_connected(timeout=15)
+    if dev[0].get_status_field('bssid') != bssid0:
+        raise Exception("Did not reconnect to AP1")
+    hwsim_utils.test_connectivity(dev[0], hapd0)
+    replacement = dev[0].get_pmksa(bssid0)
+    if replacement is None or replacement['pmkid'] == pmksa0['pmkid']:
+        raise Exception("AP1 stale PMKSA entry was not replaced")
+
+    # Only the AP1 entry was flushed; the AP2 entry is kept
+    preserved = dev[0].get_pmksa(bssid1)
+    if preserved is None or preserved['pmkid'] != pmksa1['pmkid']:
+        raise Exception("AP2 PMKSA entry lost after AP1 rejection")
+
+    # Roaming back to AP2 reuses the kept PMKSA (no new SAE)
+    dev[0].roam(bssid1)
+    reused = dev[0].get_pmksa(bssid1)
+    if reused is None or reused['pmkid'] != pmksa1['pmkid']:
+        raise Exception("AP2 PMKSA entry not reused on roam back")
+    hwsim_utils.test_connectivity(dev[0], hapd1)
 
 def test_sae_alt_sae_password_id_config(dev, apdev):
     """Configuration of alternative SAE password identifiers"""
@@ -3854,7 +3720,6 @@ def test_sae_pmksa_caching_reject_deauth(dev, apdev):
     params['wpa_key_mgmt'] = 'SAE'
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].set("sae_groups", "")
     dev[0].connect("test-sae", psk="12345678", key_mgmt="SAE",
                    scan_freq="2412")
     dev[0].request("DISCONNECT")
@@ -3893,3 +3758,350 @@ def test_sae_pmksa_caching_reject_deauth(dev, apdev):
     if not sae_auth:
         raise Exception("No fallback to SAE authentication seen")
     dev[0].wait_connected(timeout=15, error="Reconnect timed out")
+
+def test_sae_wrong_password_two_ssids(dev, apdev):
+    """SAE with wrong password for the preferred of two SSIDs"""
+    check_sae_capab(dev[0])
+    params = hostapd.wpa2_params(ssid="test-sae-1", passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE'
+    hapd = hostapd.add_ap(apdev[0], params)
+    params = hostapd.wpa2_params(ssid="test-sae-2", passphrase="87654321")
+    params['wpa_key_mgmt'] = 'SAE'
+    hapd2 = hostapd.add_ap(apdev[1], params)
+
+    dev[0].scan_for_bss(hapd.own_addr(), freq=2412)
+    dev[0].scan_for_bss(hapd2.own_addr(), freq=2412)
+    id1 = dev[0].connect("test-sae-1", psk="wrong-password", key_mgmt="SAE",
+                         scan_freq="2412", only_add_network=True)
+    dev[0].set_network(id1, "priority", "1")
+    id2 = dev[0].connect("test-sae-2", psk="87654321", key_mgmt="SAE",
+                         scan_freq="2412", only_add_network=True)
+    dev[0].request("ENABLE_NETWORK all")
+
+    ev = dev[0].wait_event(["CTRL-EVENT-AUTH-REJECT"], timeout=10)
+    if ev is None:
+        raise Exception("Wrong password not rejected")
+    if hapd.own_addr() not in ev:
+        raise Exception("Unexpected BSS rejected: " + ev)
+    ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED"], timeout=30)
+    if ev is None:
+        raise Exception("No connection with the second network")
+    if "[id=%d " % id2 not in ev:
+        raise Exception("Unexpected network used: " + ev)
+    hapd2.wait_sta()
+
+def test_sae_proto_pw_id_change_1(dev, apdev):
+    """SAE protocol testing - Password Identifier changing between Commit messages"""
+    run_sae_proto_pw_id_change(dev, apdev)
+
+def test_sae_proto_pw_id_change_2(dev, apdev):
+    """SAE protocol testing - Password Identifier changing between Commit messages and an Pw Id configured"""
+    run_sae_proto_pw_id_change(dev, apdev, id_in_use=True)
+
+def test_sae_proto_pw_id_change_3(dev, apdev):
+    """SAE protocol testing - Password Identifier changing between Commit messages and an Pw Id configured"""
+    run_sae_proto_pw_id_change(dev, apdev, id_in_use=True, rejected_groups=True)
+
+def test_sae_proto_pw_id_change_4(dev, apdev):
+    """SAE protocol testing - Password Identifier changing between Commit messages"""
+    run_sae_proto_pw_id_change(dev, apdev, rejected_groups=True)
+
+def test_sae_proto_pw_id_change_5(dev, apdev):
+    """SAE protocol testing - Password Identifier changing between Commit messages"""
+    run_sae_proto_pw_id_change(dev, apdev, use_wpa_passphrase=True)
+
+def run_sae_proto_pw_id_change(dev, apdev, id_in_use=False,
+                               rejected_groups=False, use_wpa_passphrase=False):
+    check_sae_capab(dev[0])
+    try:
+        dev[0].set("sae_pwe", "2")
+        _run_sae_proto_pw_id_change(dev, apdev, id_in_use, rejected_groups,
+                                    use_wpa_passphrase)
+    finally:
+        dev[0].set("sae_pwe", "0")
+
+def _run_sae_proto_pw_id_change(dev, apdev, id_in_use=False,
+                                rejected_groups=False,
+                                use_wpa_passphrase=False):
+    params = hostapd.wpa2_params(ssid="test-sae")
+    params['wpa_key_mgmt'] = 'SAE'
+    if use_wpa_passphrase:
+        params['wpa_passphrase'] = "12345678"
+        if id_in_use:
+            params['sae_password'] = ["foo|id=test"]
+    else:
+        params['sae_password'] = ["12345678"]
+        if id_in_use:
+            params['sae_password'] += ["foo|id=test"]
+    params['sae_pwe'] = '2'
+    params['sae_groups'] = '19 20 21'
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = apdev[0]['bssid']
+
+    dev[0].set("sae_groups", "20 19")
+
+    dev[0].scan_for_bss(bssid, freq=2412)
+    hapd.set("ext_mgmt_frame_handling", "1")
+    dev[0].connect("test-sae", sae_password="12345678", key_mgmt="SAE",
+                   scan_freq="2412", wait_connect=False)
+
+    logger.info("Commit")
+    req = ext_rx_mgmt(hapd, 11, "commit")
+
+    hapd.dump_monitor()
+
+    # Inject a Password Identifier element with unknown password identifier into
+    # the frame. In addition, add an unexpected Rejected Groups element, if
+    # used for the test case, to bypass some earlier protection in hostapd.
+    frame = binascii.hexlify(req['frame']).decode()
+    pw_id_elem = 'ff06217077206964'
+    rejected_groups_elem = 'ff035c1500'
+    extra = pw_id_elem
+    if rejected_groups:
+        extra += rejected_groups_elem;
+    logger.info("Commit (modified)")
+    hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + frame + extra)
+    logger.info("Commit")
+    hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + frame)
+
+    logger.info("Confirm")
+    for i in range(0, 10):
+        req = hapd.mgmt_rx()
+        if req is None:
+            raise Exception("MGMT RX wait timed out (confirm)")
+        if req['subtype'] == 11:
+            trans, = struct.unpack('<H', req['payload'][2:4])
+            if trans == 1:
+                logger.info("Extra Commit")
+                hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
+                continue
+            break
+        req = None
+    if not req:
+        raise Exception("Authentication frame (confirm) not received")
+
+    hapd.dump_monitor()
+    hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
+
+    logger.info("Association Request")
+    req = ext_rx_mgmt(hapd, 0, "AssocReq")
+
+    hapd.dump_monitor()
+    hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
+    for i in range(0, 10):
+        ev = hapd.wait_event(["MGMT-TX-STATUS"], timeout=5)
+        if ev is None:
+            raise Exception("Management frame TX status not reported (1)")
+        if "stype=11 ok=1" in ev:
+            continue
+        if "stype=12 ok=1" in ev:
+            continue
+        if "stype=1 ok=1" not in ev:
+            raise Exception("Unexpected management frame TX status (1): " + ev)
+        cmd = "MGMT_TX_STATUS_PROCESS %s" % (" ".join(ev.split(' ')[1:4]))
+        if "OK" not in hapd.request(cmd):
+            raise Exception("MGMT_TX_STATUS_PROCESS failed")
+        break
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+
+    dev[0].wait_connected()
+
+def test_sae_pmksa_caching_two_ess(dev, apdev):
+    """SAE and PMKSA caching with two ESSs"""
+    check_sae_capab(dev[0])
+
+    params = hostapd.wpa3_params(ssid="test-sae",
+                                 password="12345678")
+    hapd1 = hostapd.add_ap(apdev[0], params)
+    params = hostapd.wpa3_params(ssid="test-sae-2",
+                                 password="password")
+    hapd2 = hostapd.add_ap(apdev[1], params)
+
+    # Generate a PMKSA for network 1
+    dev[0].set("sae_groups", "")
+    id1 = dev[0].connect("test-sae", sae_password="12345678", key_mgmt="SAE",
+                         ieee80211w="2", scan_freq="2412")
+    hapd1.wait_sta()
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    # Generate a PMKSA for network 2
+    id2 = dev[0].connect("test-sae-2", sae_password="password", key_mgmt="SAE",
+                         ieee80211w="2", scan_freq="2412")
+    hapd2.wait_sta()
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    # Verify SAE PMKSA caching with network 1
+    hapd1.dump_monitor()
+    dev[0].select_network(id1, freq="2412")
+    dev[0].wait_connected()
+    val = dev[0].get_status_field('sae_group')
+    if val is not None:
+        raise Exception("SAE group claimed to have been used: " + val)
+    hapd1.wait_sta()
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    # Verify SAE PMKSA caching with network 2 using external 4-way handshake
+    addr = dev[0].own_addr()
+    bssid = hapd2.own_addr()
+    pmk = binascii.unhexlify(hapd2.request("GET_PMK " + addr))
+    pmkid = binascii.unhexlify(hapd2.get_pmksa(addr)['pmkid'])
+
+    hapd2.dump_monitor()
+    hapd2.set("ext_eapol_frame_io", "1")
+    dev[0].set("ext_eapol_frame_io", "1")
+
+    dev[0].select_network(id2, freq="2412")
+
+    # Wait for EAPOL-Key msg 1/4 from hostapd to determine when associated
+    msg = recv_eapol(hapd2)
+
+    # Build own EAPOL-Key msg 1/4
+    anonce = binascii.unhexlify('2222222222222222222222222222222222222222222222222222222222222222')
+    counter = 1
+    # PMKID KDE
+    key_data = binascii.unhexlify("dd14000fac04") + pmkid
+    msg = build_eapol_key_1_4(anonce, replay_counter=counter, key_info=0x88,
+                              key_data=key_data)
+    counter += 1
+    time.sleep(0.01)
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    # Receive EAPOL-Key msg 2/4
+    msg = recv_eapol(dev[0])
+    snonce = msg['rsn_key_nonce']
+
+    (ptk, kck, kek) = pmk_to_ptk(pmk, addr, bssid, snonce, anonce, sha256=True)
+
+    # Build own EAPOL-Key msg 3/4
+    dev[0].dump_monitor()
+    plain = binascii.unhexlify('30140100000fac040100000fac040100000fac08cc00dd16000fac010100dc11188831bf4aa4a8678d2b41498618')
+    wrapped = aes_wrap(kek, pad_key_data(plain))
+    msg = build_eapol_key_3_4(anonce, kck, wrapped, replay_counter=counter,
+                              key_info=0x13c8, cmac=True)
+    counter += 1
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    dev[0].wait_connected()
+
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    # Verify SAE PMKSA caching fails if AP tries to use unrelated PMKSA
+    addr = dev[0].own_addr()
+    bssid = hapd2.own_addr()
+
+    hapd1.dump_monitor()
+    hapd1.set("ext_eapol_frame_io", "1")
+    dev[0].set("ext_eapol_frame_io", "1")
+
+    dev[0].select_network(id1, freq="2412")
+
+    # Wait for EAPOL-Key msg 1/4 from hostapd to determine when associated
+    msg = recv_eapol(hapd1)
+
+    # Build own EAPOL-Key msg 1/4
+    anonce = binascii.unhexlify('3333333333333333333333333333333333333333333333333333333333333333')
+    counter = 1
+    # PMKID KDE
+    key_data = binascii.unhexlify("dd14000fac04") + pmkid
+    msg = build_eapol_key_1_4(anonce, replay_counter=counter, key_info=0x88,
+                              key_data=key_data)
+    counter += 1
+    time.sleep(0.01)
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    # Receive EAPOL-Key msg 2/4
+    msg = recv_eapol(dev[0])
+    snonce = msg['rsn_key_nonce']
+
+    (ptk, kck, kek) = pmk_to_ptk(pmk, addr, bssid, snonce, anonce, sha256=True)
+
+    # Build own EAPOL-Key msg 3/4
+    dev[0].dump_monitor()
+    plain = binascii.unhexlify('30140100000fac040100000fac040100000fac08cc00dd16000fac010100dc11188831bf4aa4a8678d2b41498618')
+    wrapped = aes_wrap(kek, pad_key_data(plain))
+    msg = build_eapol_key_3_4(anonce, kck, wrapped, replay_counter=counter,
+                              key_info=0x13c8, cmac=True)
+    counter += 1
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
+                            "CTRL-EVENT-DISCONNECTED"], timeout=10)
+    dev[0].request("DISCONNECT")
+    if ev is None:
+        raise Exception("No connection result reported")
+    if "CTRL-EVENT-CONNECTED" in ev:
+        raise Exception("Unexpected connection")
+
+def test_sae_pmksa_caching_and_psk(dev, apdev):
+    """SAE and PMKSA caching and another ESS with PSK"""
+    check_sae_capab(dev[0])
+
+    # First, generate a PMKSA using SAE in network 1
+
+    params = hostapd.wpa3_params(ssid="test-sae", password="12345678")
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    dev[0].set("sae_groups", "")
+    id1 = dev[0].connect("test-sae", sae_password="12345678", key_mgmt="SAE",
+                         ieee80211w="2", scan_freq="2412")
+    hapd.wait_sta()
+    addr = dev[0].own_addr()
+    bssid = hapd.own_addr()
+    pmk = binascii.unhexlify(hapd.request("GET_PMK " + addr))
+    pmkid = binascii.unhexlify(hapd.get_pmksa(addr)['pmkid'])
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    # Then, try to use PSK and see if AP can force PMKSA caching using
+    # unexpected entry from a different network.
+
+    params = hostapd.wpa2_params(ssid="test-psk", passphrase="password")
+    hapd = hostapd.add_ap(apdev[0], params)
+    hapd.set("ext_eapol_frame_io", "1")
+    dev[0].set("ext_eapol_frame_io", "1")
+
+    id2 = dev[0].connect("test-psk", psk="password", scan_freq="2412",
+                         wait_connect=False)
+
+    # Wait for EAPOL-Key msg 1/4 from hostapd to determine when associated
+    msg = recv_eapol(hapd)
+
+    # Build own EAPOL-Key msg 1/4
+    anonce = binascii.unhexlify('2222222222222222222222222222222222222222222222222222222222222222')
+    counter = 1
+    # PMKID KDE
+    key_data = binascii.unhexlify("dd14000fac04") + pmkid
+    msg = build_eapol_key_1_4(anonce, replay_counter=counter,
+                              key_data=key_data)
+    counter += 1
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    # Receive EAPOL-Key msg 2/4
+    msg = recv_eapol(dev[0])
+    snonce = msg['rsn_key_nonce']
+
+    (ptk, kck, kek) = pmk_to_ptk(pmk, addr, bssid, snonce, anonce)
+
+    plain = binascii.unhexlify('30140100000fac040100000fac040100000fac020c00dd16000fac010100dc11188831bf4aa4a8678d2b41498618')
+    wrapped = aes_wrap(kek, pad_key_data(plain))
+    msg = build_eapol_key_3_4(anonce, kck, wrapped, replay_counter=counter)
+    counter += 1
+    send_eapol(dev[0], bssid, build_eapol(msg))
+
+    ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
+                            "CTRL-EVENT-DISCONNECTED"], timeout=10)
+    dev[0].request("DISCONNECT")
+    if ev is None:
+        raise Exception("No connection result reported")
+    if "CTRL-EVENT-CONNECTED" in ev:
+        raise Exception("Unexpected connection")

@@ -541,50 +541,6 @@ fail:
 }
 
 
-static int hkdf_extract(size_t hash_len, const u8 *salt, size_t salt_len,
-			size_t num_elem, const u8 *addr[], const size_t len[],
-			u8 *prk)
-{
-	if (hash_len == 32)
-		return hmac_sha256_vector(salt, salt_len, num_elem, addr, len,
-					  prk);
-#ifdef CONFIG_SHA384
-	if (hash_len == 48)
-		return hmac_sha384_vector(salt, salt_len, num_elem, addr, len,
-					  prk);
-#endif /* CONFIG_SHA384 */
-#ifdef CONFIG_SHA512
-	if (hash_len == 64)
-		return hmac_sha512_vector(salt, salt_len, num_elem, addr, len,
-					  prk);
-#endif /* CONFIG_SHA512 */
-	return -1;
-}
-
-
-static int hkdf_expand(size_t hash_len, const u8 *prk, size_t prk_len,
-		       const char *info, u8 *okm, size_t okm_len)
-{
-	size_t info_len = os_strlen(info);
-
-	if (hash_len == 32)
-		return hmac_sha256_kdf(prk, prk_len, NULL,
-				       (const u8 *) info, info_len,
-				       okm, okm_len);
-#ifdef CONFIG_SHA384
-	if (hash_len == 48)
-		return hmac_sha384_kdf(prk, prk_len, NULL,
-				       (const u8 *) info, info_len,
-				       okm, okm_len);
-#endif /* CONFIG_SHA384 */
-#ifdef CONFIG_SHA512
-	if (hash_len == 64)
-		return hmac_sha512_kdf(prk, prk_len, NULL,
-				       (const u8 *) info, info_len,
-				       okm, okm_len);
-#endif /* CONFIG_SHA512 */
-	return -1;
-}
 
 
 static int sswu_curve_param(int group, int *z)
@@ -1658,7 +1614,7 @@ static int sae_derive_keys(struct sae_data *sae, const u8 *k)
 	os_memcpy(sae->pmkid, val, SAE_PMKID_LEN);
 #ifdef CONFIG_SAE_PK
 	if (sae->pk) {
-		os_memcpy(sae->tmp->kek, keys + hash_len + SAE_PMK_LEN,
+		os_memcpy(sae->tmp->kek, keys + hash_len + pmk_len,
 			  hash_len);
 		sae->tmp->kek_len = hash_len;
 		wpa_hexdump_key(MSG_DEBUG, "SAE: KEK for SAE-PK",
@@ -1701,22 +1657,38 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 {
 	u8 *pos;
 
-	if (sae->tmp == NULL)
+	if (!sae->tmp || !sae->tmp->own_commit_scalar ||
+	    (sae->tmp->ec && !sae->tmp->own_commit_element_ecc) ||
+	    (!sae->tmp->ec && !sae->tmp->own_commit_element_ffc)) {
+		wpa_printf(MSG_INFO, "%s: No own commit values available",
+			   __func__);
 		return -1;
+	}
 
+	if (wpabuf_tailroom(buf) < 2)
+		goto no_room;
 	wpabuf_put_le16(buf, sae->group); /* Finite Cyclic Group */
+
 	if (!sae->h2e && token) {
+		if (wpabuf_tailroom(buf) < wpabuf_len(token))
+			goto no_room;
 		wpabuf_put_buf(buf, token);
 		wpa_hexdump(MSG_DEBUG, "SAE: Anti-clogging token",
 			    wpabuf_head(token), wpabuf_len(token));
 	}
+
+	if (wpabuf_tailroom(buf) < (size_t) sae->tmp->prime_len)
+		goto no_room;
 	pos = wpabuf_put(buf, sae->tmp->prime_len);
 	if (crypto_bignum_to_bin(sae->tmp->own_commit_scalar, pos,
 				 sae->tmp->prime_len, sae->tmp->prime_len) < 0)
 		return -1;
 	wpa_hexdump(MSG_DEBUG, "SAE: own commit-scalar",
 		    pos, sae->tmp->prime_len);
+
 	if (sae->tmp->ec) {
+		if (wpabuf_tailroom(buf) < 2U * sae->tmp->prime_len)
+			goto no_room;
 		pos = wpabuf_put(buf, 2 * sae->tmp->prime_len);
 		if (crypto_ec_point_to_bin(sae->tmp->ec,
 					   sae->tmp->own_commit_element_ecc,
@@ -1727,6 +1699,8 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 		wpa_hexdump(MSG_DEBUG, "SAE: own commit-element(y)",
 			    pos + sae->tmp->prime_len, sae->tmp->prime_len);
 	} else {
+		if (wpabuf_tailroom(buf) < (size_t) sae->tmp->prime_len)
+			goto no_room;
 		pos = wpabuf_put(buf, sae->tmp->prime_len);
 		if (crypto_bignum_to_bin(sae->tmp->own_commit_element_ffc, pos,
 					 sae->tmp->prime_len,
@@ -1738,6 +1712,8 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 
 	if (identifier) {
 		/* Password Identifier element */
+		if (wpabuf_tailroom(buf) < 3 + identifier_len)
+			goto no_room;
 		wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
 		wpabuf_put_u8(buf, 1 + identifier_len);
 		wpabuf_put_u8(buf, WLAN_EID_EXT_PASSWORD_IDENTIFIER);
@@ -1749,6 +1725,9 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 	if (sae->h2e && sae->tmp->own_rejected_groups) {
 		wpa_hexdump_buf(MSG_DEBUG, "SAE: own Rejected Groups",
 				sae->tmp->own_rejected_groups);
+		if (wpabuf_tailroom(buf) <
+		    3 + wpabuf_len(sae->tmp->own_rejected_groups))
+			goto no_room;
 		wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
 		wpabuf_put_u8(buf,
 			      1 + wpabuf_len(sae->tmp->own_rejected_groups));
@@ -1757,6 +1736,8 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 	}
 
 	if (sae->h2e && token) {
+		if (wpabuf_tailroom(buf) < 3 + wpabuf_len(token))
+			goto no_room;
 		wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
 		wpabuf_put_u8(buf, 1 + wpabuf_len(token));
 		wpabuf_put_u8(buf, WLAN_EID_EXT_ANTI_CLOGGING_TOKEN);
@@ -1769,6 +1750,8 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 	if (wpa_key_mgmt_sae_ext_key(sae->akmp)) {
 		u32 suite = wpa_akm_to_suite(sae->akmp);
 
+		if (wpabuf_tailroom(buf) < 3 + RSN_SELECTOR_LEN)
+			goto no_room;
 		wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
 		wpabuf_put_u8(buf, 1 + RSN_SELECTOR_LEN);
 		wpabuf_put_u8(buf, WLAN_EID_EXT_AKM_SUITE_SELECTOR);
@@ -1778,6 +1761,9 @@ int sae_write_commit(struct sae_data *sae, struct wpabuf *buf,
 	}
 
 	return 0;
+no_room:
+	wpa_printf(MSG_INFO, "%s: Not enough room for commit", __func__);
+	return -1;
 }
 
 
@@ -1967,6 +1953,7 @@ static u16 sae_parse_commit_element_ecc(struct sae_data *sae, const u8 **pos,
 					const u8 *end)
 {
 	u8 prime[SAE_MAX_ECC_PRIME_LEN];
+	struct crypto_ec_point *elem;
 
 	if (2 * sae->tmp->prime_len > end - *pos) {
 		wpa_printf(MSG_DEBUG, "SAE: Not enough data for "
@@ -1992,19 +1979,21 @@ static u16 sae_parse_commit_element_ecc(struct sae_data *sae, const u8 **pos,
 	wpa_hexdump(MSG_DEBUG, "SAE: Peer commit-element(y)",
 		    *pos + sae->tmp->prime_len, sae->tmp->prime_len);
 
-	crypto_ec_point_deinit(sae->tmp->peer_commit_element_ecc, 0);
-	sae->tmp->peer_commit_element_ecc =
-		crypto_ec_point_from_bin(sae->tmp->ec, *pos);
-	if (!sae->tmp->peer_commit_element_ecc) {
+	elem = crypto_ec_point_from_bin(sae->tmp->ec, *pos);
+	if (!elem) {
 		wpa_printf(MSG_DEBUG, "SAE: Peer element is not a valid point");
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 
-	if (!crypto_ec_point_is_on_curve(sae->tmp->ec,
-					 sae->tmp->peer_commit_element_ecc)) {
+	if (!crypto_ec_point_is_on_curve(sae->tmp->ec, elem)) {
 		wpa_printf(MSG_DEBUG, "SAE: Peer element is not on curve");
+		crypto_ec_point_deinit(elem, 0);
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
+
+	/* Replace the stored element only after validation. */
+	crypto_ec_point_deinit(sae->tmp->peer_commit_element_ecc, 0);
+	sae->tmp->peer_commit_element_ecc = elem;
 
 	*pos += 2 * sae->tmp->prime_len;
 
@@ -2015,7 +2004,7 @@ static u16 sae_parse_commit_element_ecc(struct sae_data *sae, const u8 **pos,
 static u16 sae_parse_commit_element_ffc(struct sae_data *sae, const u8 **pos,
 					const u8 *end)
 {
-	struct crypto_bignum *res, *one;
+	struct crypto_bignum *res, *one, *elem;
 	const u8 one_bin[1] = { 0x01 };
 
 	if (sae->tmp->prime_len > end - *pos) {
@@ -2026,35 +2015,39 @@ static u16 sae_parse_commit_element_ffc(struct sae_data *sae, const u8 **pos,
 	wpa_hexdump(MSG_DEBUG, "SAE: Peer commit-element", *pos,
 		    sae->tmp->prime_len);
 
-	crypto_bignum_deinit(sae->tmp->peer_commit_element_ffc, 0);
-	sae->tmp->peer_commit_element_ffc =
-		crypto_bignum_init_set(*pos, sae->tmp->prime_len);
-	if (sae->tmp->peer_commit_element_ffc == NULL)
+	elem = crypto_bignum_init_set(*pos, sae->tmp->prime_len);
+	if (!elem)
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	/* 1 < element < p - 1 */
 	res = crypto_bignum_init();
 	one = crypto_bignum_init_set(one_bin, sizeof(one_bin));
 	if (!res || !one ||
 	    crypto_bignum_sub(sae->tmp->prime, one, res) ||
-	    crypto_bignum_is_zero(sae->tmp->peer_commit_element_ffc) ||
-	    crypto_bignum_is_one(sae->tmp->peer_commit_element_ffc) ||
-	    crypto_bignum_cmp(sae->tmp->peer_commit_element_ffc, res) >= 0) {
+	    crypto_bignum_is_zero(elem) ||
+	    crypto_bignum_is_one(elem) ||
+	    crypto_bignum_cmp(elem, res) >= 0) {
 		crypto_bignum_deinit(res, 0);
 		crypto_bignum_deinit(one, 0);
+		crypto_bignum_deinit(elem, 0);
 		wpa_printf(MSG_DEBUG, "SAE: Invalid peer element");
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 	crypto_bignum_deinit(one, 0);
 
 	/* scalar-op(r, ELEMENT) = 1 modulo p */
-	if (crypto_bignum_exptmod(sae->tmp->peer_commit_element_ffc,
-				  sae->tmp->order, sae->tmp->prime, res) < 0 ||
+	if (crypto_bignum_exptmod(elem, sae->tmp->order, sae->tmp->prime,
+				  res) < 0 ||
 	    !crypto_bignum_is_one(res)) {
 		wpa_printf(MSG_DEBUG, "SAE: Invalid peer element (scalar-op)");
 		crypto_bignum_deinit(res, 0);
+		crypto_bignum_deinit(elem, 0);
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 	crypto_bignum_deinit(res, 0);
+
+	/* Replace the stored element only after validation. */
+	crypto_bignum_deinit(sae->tmp->peer_commit_element_ffc, 0);
+	sae->tmp->peer_commit_element_ffc = elem;
 
 	*pos += sae->tmp->prime_len;
 
@@ -2205,6 +2198,7 @@ u16 sae_parse_commit(struct sae_data *sae, const u8 *data, size_t len,
 		     int h2e, int *ie_offset)
 {
 	const u8 *pos = data, *end = data + len;
+	struct crypto_bignum *prev_scalar;
 	u16 res;
 
 	/* Check Finite Cyclic Group */
@@ -2218,15 +2212,29 @@ u16 sae_parse_commit(struct sae_data *sae, const u8 *data, size_t len,
 	/* Optional Anti-Clogging Token */
 	sae_parse_commit_token(sae, &pos, end, token, token_len, h2e);
 
+	/*
+	 * Keep the previous peer commit-scalar until the commit-element has
+	 * been validated as well, so that a rejected Commit message does not
+	 * leave a new commit-scalar paired with the old commit-element.
+	 */
+	prev_scalar = sae->peer_commit_scalar;
+	sae->peer_commit_scalar = NULL;
+
 	/* commit-scalar */
 	res = sae_parse_commit_scalar(sae, &pos, end);
-	if (res != WLAN_STATUS_SUCCESS)
+	if (res != WLAN_STATUS_SUCCESS) {
+		sae->peer_commit_scalar = prev_scalar;
 		return res;
+	}
 
 	/* commit-element */
 	res = sae_parse_commit_element(sae, &pos, end);
-	if (res != WLAN_STATUS_SUCCESS)
+	if (res != WLAN_STATUS_SUCCESS) {
+		crypto_bignum_deinit(sae->peer_commit_scalar, 0);
+		sae->peer_commit_scalar = prev_scalar;
 		return res;
+	}
+	crypto_bignum_deinit(prev_scalar, 0);
 
 	if (ie_offset)
 		*ie_offset = pos - data;
@@ -2402,13 +2410,23 @@ int sae_write_confirm(struct sae_data *sae, struct wpabuf *buf)
 	int res;
 
 	if (!sae->tmp || !sae->tmp->own_commit_scalar ||
-	    !sae->peer_commit_scalar) {
-		wpa_printf(MSG_INFO, "%s: No own/peer scalar available",
+	    !sae->peer_commit_scalar ||
+	    (sae->tmp->ec && (!sae->tmp->own_commit_element_ecc ||
+			      !sae->tmp->peer_commit_element_ecc)) ||
+	    (!sae->tmp->ec && (!sae->tmp->own_commit_element_ffc ||
+			       !sae->tmp->peer_commit_element_ffc))) {
+		wpa_printf(MSG_INFO,
+			   "%s: No own/peer scalar or element available",
 			   __func__);
 		return -1;
 	}
 
 	hash_len = sae->tmp->kck_len;
+	if (wpabuf_tailroom(buf) < 2 + hash_len) {
+		wpa_printf(MSG_INFO, "%s: Not enough room for confirm",
+			   __func__);
+		return -1;
+	}
 
 	/* Send-Confirm */
 	if (sae->send_confirm < 0xffff)

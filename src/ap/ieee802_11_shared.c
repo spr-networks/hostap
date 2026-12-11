@@ -22,8 +22,10 @@
 #include "ieee802_11.h"
 
 
-static u8 * hostapd_eid_timeout_interval(u8 *pos, u8 type, u32 value)
+static u8 * hostapd_eid_timeout_interval(u8 *pos, u8 *end, u8 type, u32 value)
 {
+	if (end - pos < 7)
+		return pos;
 	*pos++ = WLAN_EID_TIMEOUT_INTERVAL;
 	*pos++ = 5;
 	*pos++ = type;
@@ -34,12 +36,11 @@ static u8 * hostapd_eid_timeout_interval(u8 *pos, u8 type, u32 value)
 }
 
 
-u8 * hostapd_eid_assoc_comeback_time(struct hostapd_data *hapd,
-				     struct sta_info *sta, u8 *eid)
+static u32 hostapd_comeback_time(struct hostapd_data *hapd,
+				 struct sta_info *sta)
 {
 	u32 timeout, tu;
 	struct os_reltime now, passed;
-	u8 type = WLAN_TIMEOUT_ASSOC_COMEBACK;
 
 	os_get_reltime(&now);
 	os_reltime_sub(&now, &sta->sa_query_start, &passed);
@@ -51,12 +52,82 @@ u8 * hostapd_eid_assoc_comeback_time(struct hostapd_data *hapd,
 	if (timeout < hapd->conf->assoc_sa_query_max_timeout)
 		timeout++; /* add some extra time for local timers */
 
+	return timeout;
+}
+
+
+u8 * hostapd_eid_assoc_comeback_time(struct hostapd_data *hapd,
+				     struct sta_info *sta, u8 *eid, u8 *end)
+{
+	u32 timeout;
+	u8 type = WLAN_TIMEOUT_ASSOC_COMEBACK;
+
+	timeout = hostapd_comeback_time(hapd, sta);
+
 #ifdef CONFIG_TESTING_OPTIONS
 	if (hapd->conf->test_assoc_comeback_type != -1)
 		type = hapd->conf->test_assoc_comeback_type;
 #endif /* CONFIG_TESTING_OPTIONS */
-	return hostapd_eid_timeout_interval(eid, type, timeout);
+	return hostapd_eid_timeout_interval(eid, end, type, timeout);
 }
+
+
+#if defined(CONFIG_ENC_ASSOC) || defined(CONFIG_IEEE8021X_AUTH)
+
+static u8 * hostapd_eid_pasn_comeback(u8 *pos, size_t max_len, u32 timeout)
+{
+	struct wpabuf *elem;
+
+	/* Temporary buffer large enough to hold the PASN Parameters element
+	 * containing only a Comeback Info field with a Comeback After subfield
+	 * and no actual cookie data.
+	 */
+	elem = wpabuf_alloc(WLAN_PASN_COMEBACK_INFO_BUF_LEN);
+	if (!elem)
+		return NULL;
+
+	wpa_pasn_add_parameter_ie(elem, 0, WPA_PASN_WRAPPED_DATA_NO, NULL,
+				  false, NULL, timeout);
+
+	if (wpabuf_len(elem) > max_len) {
+		wpa_printf(MSG_INFO,
+			   "PASN: No room left to insert Comeback Info");
+		wpabuf_free(elem);
+		return NULL;
+	}
+	os_memcpy(pos, wpabuf_head(elem), wpabuf_len(elem));
+	pos += wpabuf_len(elem);
+	wpabuf_free(elem);
+
+	return pos;
+}
+
+
+u8 * hostapd_add_auth_comeback(struct hostapd_data *hapd, struct sta_info *sta,
+			       u8 *pos, size_t max_len, u16 auth_alg)
+{
+	u32 timeout;
+
+	timeout = hostapd_comeback_time(hapd, sta);
+
+	switch (auth_alg) {
+	case WLAN_AUTH_EPPKE:
+		return hostapd_eid_pasn_comeback(pos, max_len, timeout);
+	case WLAN_AUTH_802_1X:
+		if (max_len < 7)
+			return NULL;
+		return hostapd_eid_timeout_interval(pos, pos + max_len,
+						    WLAN_TIMEOUT_AUTH_COMEBACK,
+						    timeout);
+	default:
+		wpa_printf(MSG_INFO,
+			   "Unexpected auth_alg=%u for authentication comeback procedure",
+			   auth_alg);
+		return NULL;
+	}
+}
+
+#endif /* CONFIG_ENC_ASSOC || CONFIG_IEEE8021X_AUTH */
 
 
 /* MLME-SAQuery.request */
@@ -397,7 +468,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
 		break;
 	case 3: /* Bits 24-31 */
 #ifdef CONFIG_WNM_AP
-		*pos |= 0x02; /* Bit 25 - SSID List */
+		if (hapd->conf->ssid_list_activated)
+			*pos |= 0x02; /* Bit 25 - SSID List */
 #endif /* CONFIG_WNM_AP */
 		if (hapd->conf->time_advertisement == 2)
 			*pos |= 0x08; /* Bit 27 - UTC TSF Offset */
@@ -494,18 +566,58 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
 		if (hapd->iconf->channel_usage)
 			*pos |= 0x01; /* Bit 104 - Channel Usage support */
 		break;
+	case 14: /* Bits 112-119 */
+#ifdef CONFIG_PQC
+		/* Bit 117 - Extended Length Element Support */
+		if (hostapd_pqc_enabled(hapd->conf))
+			*pos |= 0x20;
+#endif /* CONFIG_PQC */
+		break;
 	}
 }
 
 
-u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid,
+static void hostapd_clear_ext_capab_byte(struct hostapd_data *hapd,
+					 u8 *pos, int idx)
+{
+	/* Clear bit 78 if TWT responder support is disabled */
+	if (idx == 9 &&
+#ifdef CONFIG_IEEE80211AX
+	    !hostapd_get_he_twt_responder(hapd, IEEE80211_MODE_AP) &&
+#endif /* CONFIG_IEEE80211AX */
+	    !hostapd_get_ht_vht_twt_responder(hapd))
+		*pos &= ~0x40;
+
+	/*
+	 * Clear bits 83 and 22 if EMA and MBSSID are not enabled
+	 * otherwise association fails with some clients
+	 */
+	if (idx == 10 && hapd->iconf->mbssid < ENHANCED_MBSSID_ENABLED)
+		*pos &= ~0x08;
+
+	if (idx == 2 && !hapd->iconf->mbssid)
+		*pos &= ~0x40;
+}
+
+
+u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid, size_t max_len,
 			   bool mbssid_complete)
 {
 	u8 *pos = eid;
-	u8 len = EXT_CAPA_MAX_LEN, i;
+	u8 len = EXT_CAPAB_DEFINED_OCTETS, i;
 
 	if (len < hapd->iface->extended_capa_len)
 		len = hapd->iface->extended_capa_len;
+#ifdef CONFIG_TESTING_OPTIONS
+	if (hapd->conf->ext_capa && wpabuf_len(hapd->conf->ext_capa) > len)
+		len = wpabuf_len(hapd->conf->ext_capa);
+#endif /* CONFIG_TESTING_OPTIONS */
+	if (len > max_len) {
+		wpa_printf(MSG_INFO,
+			   "%s: Not enough room for Extended Capabilities element (len=%u max_len=%zu)",
+			   __func__, len, max_len);
+		return eid;
+	}
 
 	*pos++ = WLAN_EID_EXT_CAPAB;
 	*pos++ = len;
@@ -517,17 +629,18 @@ u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid,
 			*pos |= hapd->iface->extended_capa[i];
 		}
 
-		if (i < EXT_CAPA_MAX_LEN) {
-			*pos &= ~hapd->conf->ext_capa_mask[i];
-			*pos |= hapd->conf->ext_capa[i];
-		}
+		/*
+		 * Clear Extended Capabilities bits for features
+		 * disabled through hostapd configuration
+		 */
+		hostapd_clear_ext_capab_byte(hapd, pos, i);
 
-		/* Clear bits 83 and 22 if EMA and MBSSID are not enabled
-		 * otherwise association fails with some clients */
-		if (i == 10 && hapd->iconf->mbssid < ENHANCED_MBSSID_ENABLED)
-			*pos &= ~0x08;
-		if (i == 2 && !hapd->iconf->mbssid)
-			*pos &= ~0x40;
+		if (hapd->conf->ext_capa_mask &&
+		    i < wpabuf_len(hapd->conf->ext_capa_mask))
+			*pos &= ~wpabuf_head_u8(hapd->conf->ext_capa_mask)[i];
+		if (hapd->conf->ext_capa &&
+		    i < wpabuf_len(hapd->conf->ext_capa))
+			*pos |= wpabuf_head_u8(hapd->conf->ext_capa)[i];
 	}
 
 	while (len > 0 && eid[1 + len] == 0) {
@@ -1112,8 +1225,8 @@ int get_tx_parameters(struct sta_info *sta, int ap_max_chanwidth,
 #endif /* CONFIG_OCV */
 
 
-u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
-		       u64 capab_mask)
+static u8 * hostapd_eid_rsnxe_akm(struct hostapd_data *hapd, u8 *eid,
+				  size_t len, u64 capab_mask, int key_mgmt)
 {
 	u8 *pos = eid;
 	bool sae_pk = false;
@@ -1127,11 +1240,11 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
 	sae_pk = hostapd_sae_pk_in_use(hapd->conf);
 #endif /* CONFIG_SAE_PK */
 
-	if (wpa_key_mgmt_sae(hapd->conf->wpa_key_mgmt) &&
+	if (wpa_key_mgmt_sae(key_mgmt) &&
 	    (hapd->conf->sae_pwe == SAE_PWE_HASH_TO_ELEMENT ||
 	     hapd->conf->sae_pwe == SAE_PWE_BOTH ||
 	     hostapd_sae_pw_id_in_use(hapd->conf) || sae_pk ||
-	     wpa_key_mgmt_sae_ext_key(hapd->conf->wpa_key_mgmt)) &&
+	     wpa_key_mgmt_sae_ext_key(key_mgmt)) &&
 	    hapd->conf->sae_pwe != SAE_PWE_FORCE_HUNT_AND_PECK) {
 		capab |= BIT(WLAN_RSNX_CAPAB_SAE_H2E);
 #ifdef CONFIG_SAE_PK
@@ -1156,7 +1269,7 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
 	    hapd->conf->spp_amsdu)
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 #ifdef CONFIG_ENC_ASSOC
-	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy)
+	/* Per IEEE Std 802.11bi-2026, 12.16.7 (PMKSA caching privacy)
 	 * a STA that sets the PMKSA Caching Privacy Support
 	 * field in the RSNXE to 1 shall set the (Re)Association
 	 * Frame Encryption Support field in the RSNXE to 1.
@@ -1166,8 +1279,7 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
 	    (hapd->conf->assoc_frame_encryption ||
 	    hapd->conf->pmksa_caching_privacy))
 		capab |= BIT(WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION);
-	if ((hapd->conf->wpa_key_mgmt |
-	     hostapd_config_sp_key_mgmt(hapd->conf)) & WPA_KEY_MGMT_EPPKE)
+	if (key_mgmt & WPA_KEY_MGMT_EPPKE)
 		capab |= BIT(WLAN_RSNX_CAPAB_KEK_IN_PASN);
 	if (hapd->conf->pmksa_caching_privacy)
 		capab |= BIT(WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY);
@@ -1200,6 +1312,14 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
 	}
 
 	return pos;
+}
+
+
+u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
+		       u64 capab_mask)
+{
+	return hostapd_eid_rsnxe_akm(hapd, eid, len, capab_mask,
+				     hapd->conf->wpa_key_mgmt);
 }
 
 
@@ -1311,8 +1431,12 @@ u8 * hostapd_eid_security_profile(struct hostapd_data *hapd, u8 *eid)
 			bitmap[p / 8] |= BIT(p % 8);
 	}
 
-	rsnxe_end = hostapd_eid_rsnxe(hapd, rsnxe_buf, sizeof(rsnxe_buf),
-				      ~0ULL);
+	/* The Security Profile element carries the capabilities that apply
+	 * to the AKMs implied by the enabled security profiles. */
+	rsnxe_end = hostapd_eid_rsnxe_akm(
+		hapd, rsnxe_buf, sizeof(rsnxe_buf), ~0ULL,
+		hapd->conf->wpa_key_mgmt |
+		hostapd_config_sp_key_mgmt(hapd->conf));
 	if (rsnxe_end > rsnxe_buf + 2) {
 		ext_rsn_capab_len = rsnxe_end - rsnxe_buf - 2;
 		if (ext_rsn_capab_len > sizeof(ext_rsn_capab)) {

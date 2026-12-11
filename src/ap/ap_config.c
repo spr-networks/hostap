@@ -157,6 +157,7 @@ void hostapd_config_defaults_bss(struct hostapd_bss_config *bss)
 	 * This can be enabled by default once the implementation has been fully
 	 * completed and tested with other implementations. */
 	bss->tls_flags = TLS_CONN_DISABLE_TLSv1_3;
+	bss->eap_peap_crypto_binding = 1;
 
 	bss->max_auth_rounds = 100;
 	bss->max_auth_rounds_short = 50;
@@ -203,6 +204,10 @@ void hostapd_config_defaults_bss(struct hostapd_bss_config *bss)
 	bss->wmm_ac_params[1] = ac_bk;
 	bss->wmm_ac_params[2] = ac_vi;
 	bss->wmm_ac_params[3] = ac_vo;
+
+#ifdef CONFIG_WNM_AP
+	bss->ssid_list_activated = true;
+#endif /* CONFIG_WNM_AP */
 }
 
 
@@ -506,8 +511,8 @@ static int hostapd_config_read_wpa_psk(const char *fname,
 			ok = 1;
 		if (!ok) {
 			wpa_printf(MSG_ERROR,
-				   "Invalid PSK '%s' on line %d in '%s'",
-				   pos, line, fname);
+				   "Invalid PSK on line %d in '%s'",
+				   line, fname);
 			os_free(psk);
 			ret = -1;
 			break;
@@ -952,6 +957,7 @@ void hostapd_config_free_bss(struct hostapd_bss_config *conf)
 	os_free(conf->dh_file);
 	os_free(conf->openssl_ciphers);
 	os_free(conf->openssl_ecdh_curves);
+	os_free(conf->openssl_sigalgs);
 	os_free(conf->pac_opaque_encr_key);
 	os_free(conf->eap_fast_a_id);
 	os_free(conf->eap_fast_a_id_info);
@@ -1096,6 +1102,9 @@ void hostapd_config_free_bss(struct hostapd_bss_config *conf)
 	os_free(conf->security_profiles);
 
 	wpabuf_clear_free(conf->sae_pw_id_key);
+
+	wpabuf_free(conf->ext_capa_mask);
+	wpabuf_free(conf->ext_capa);
 
 	os_free(conf);
 }
@@ -1652,6 +1661,22 @@ static int hostapd_config_check_bss(struct hostapd_bss_config *bss,
 	}
 #endif /* CONFIG_IEEE80211BE */
 
+#ifdef CONFIG_IEEE80211BN
+	if (full_config && conf->ieee80211bn && !bss->disable_11bn &&
+	    (!conf->ieee80211be || bss->disable_11be)) {
+		wpa_printf(MSG_INFO,
+			   "Cannot enable ieee80211bn without ieee80211be");
+		return -1;
+	}
+
+	if (full_config && conf->ieee80211bn && !bss->disable_11bn &&
+	    !bss->mld_ap) {
+		wpa_printf(MSG_INFO,
+			   "Cannot enable ieee80211bn without mld_ap");
+		return -1;
+	}
+#endif /* CONFIG_IEEE80211BN */
+
 	if (full_config && bss->ignore_broadcast_ssid && conf->mbssid) {
 		wpa_printf(MSG_ERROR,
 			   "Hidden SSID is not suppored when MBSSID is enabled");
@@ -1987,4 +2012,18 @@ int hostapd_config_all_key_mgmt(const struct hostapd_bss_config *conf)
 bool hostapd_config_sae_ext_key(const struct hostapd_bss_config *conf)
 {
 	return wpa_key_mgmt_sae_ext_key(hostapd_config_all_key_mgmt(conf));
+}
+
+
+bool hostapd_pqc_enabled(const struct hostapd_bss_config *conf)
+{
+	unsigned int i;
+
+	for (i = 0;
+	     conf->security_profiles && conf->security_profiles[i] >= 0; i++) {
+		if (sec_prof_pqc(conf->security_profiles[i]))
+			return true;
+	}
+
+	return false;
 }

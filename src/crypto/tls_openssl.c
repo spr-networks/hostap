@@ -2114,6 +2114,14 @@ int tls_connection_shutdown(void *ssl_ctx, struct tls_connection *conn)
 	if (conn == NULL)
 		return -1;
 
+	/* Clear borrowed peer certificate pointers before resetting the SSL
+	 * session so stale pointers cannot survive into a subsequent handshake
+	 * (e.g., during EAP fast re-authentication if session resumption is
+	 * rejected). */
+	conn->peer_cert = NULL;
+	conn->peer_issuer = NULL;
+	conn->peer_issuer_issuer = NULL;
+
 	/* Shutdown previous TLS connection without notifying the peer
 	 * because the connection was already terminated in practice
 	 * and "close notify" shutdown alert would confuse AS. */
@@ -2330,9 +2338,10 @@ static int match_dn_field(const X509 *cert, int nid, const char *field,
 					  len) == 0;
 		}
 		if (!ret) {
-			wpa_printf(MSG_ERROR,
-				   "OpenSSL: Failed to match %s '%s' with certificate DN field value '%s'",
-				   field, value, ASN1_STRING_get0_data(cn));
+			wpa_printf(MSG_INFO,
+				   "OpenSSL: Failed to match %s '%s' with certificate DN field value '%.*s'",
+				   field, value, ASN1_STRING_length(cn),
+				   ASN1_STRING_get0_data(cn));
 		}
 		break;
 	}
@@ -4875,7 +4884,7 @@ int tls_connection_get_eap_fast_key(void *tls_ctx, struct tls_connection *conn,
 	os_free(rnd);
 	if (ret == 0)
 		os_memcpy(out, _out + skip, out_len);
-	bin_clear_free(tmp_out, skip);
+	bin_clear_free(tmp_out, skip + out_len);
 
 	return ret;
 #else /* OPENSSL_NEED_EAP_FAST_PRF */
@@ -5478,12 +5487,14 @@ static int ocsp_resp_cb(SSL *s, void *arg)
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL) {
 		wpa_printf(MSG_INFO, "OpenSSL: OCSP responder error %d (%s)",
 			   status, OCSP_response_status_str(status));
+		OCSP_RESPONSE_free(rsp);
 		return 0;
 	}
 
 	basic = OCSP_response_get1_basic(rsp);
 	if (!basic) {
 		wpa_printf(MSG_INFO, "OpenSSL: Could not find BasicOCSPResponse");
+		OCSP_RESPONSE_free(rsp);
 		return 0;
 	}
 
@@ -5715,6 +5726,39 @@ static int is_tpm2_key(const char *path)
 }
 
 
+static int openssl_set_sigalgs(SSL_CTX *ssl_ctx, SSL *ssl, const char *sigalgs)
+{
+	if (!sigalgs || !sigalgs[0])
+		return 0;
+
+#if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER)
+	wpa_printf(MSG_INFO, "OpenSSL: openssl_sigalgs not supported");
+	return -1;
+#else /* OPENSSL_IS_BORINGSSL || LIBRESSL_VERSION_NUMBER */
+
+	wpa_printf(MSG_DEBUG, "OpenSSL: Set signature algorithms '%s'",
+		   sigalgs);
+
+	if (ssl) {
+		if (SSL_set1_sigalgs_list(ssl, sigalgs) != 1 ||
+		    SSL_set1_client_sigalgs_list(ssl, sigalgs) != 1)
+			goto fail;
+	} else {
+		if (SSL_CTX_set1_sigalgs_list(ssl_ctx, sigalgs) != 1 ||
+		    SSL_CTX_set1_client_sigalgs_list(ssl_ctx, sigalgs) != 1)
+			goto fail;
+	}
+
+	return 0;
+fail:
+	wpa_printf(MSG_INFO,
+		   "OpenSSL: Failed to set signature algorithms '%s'",
+		   sigalgs);
+	return -1;
+#endif /* OPENSSL_IS_BORINGSSL || LIBRESSL_VERSION_NUMBER */
+}
+
+
 int tls_connection_set_params(void *tls_ctx, struct tls_connection *conn,
 			      const struct tls_connection_params *params)
 {
@@ -5923,6 +5967,9 @@ int tls_connection_set_params(void *tls_ctx, struct tls_connection *conn,
 #endif /* OPENSSL_IS_BORINGSSL */
 	}
 
+	if (openssl_set_sigalgs(NULL, conn->ssl, params->openssl_sigalgs) < 0)
+		return -1;
+
 #ifdef OPENSSL_IS_BORINGSSL
 	if (params->flags & TLS_CONN_REQUEST_OCSP) {
 		SSL_enable_ocsp_stapling(conn->ssl);
@@ -5995,9 +6042,22 @@ static const char * openssl_pkey_type_str(const EVP_PKEY *pkey)
 		return "DH";
 	case EVP_PKEY_EC:
 		return "EC";
-	default:
-		return "?";
 	}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	/*
+	 * Algorithms implemented in a provider, e.g., ML-DSA, do not have a
+	 * built-in EVP_PKEY type.
+	 */
+	{
+		const char *name = EVP_PKEY_get0_type_name(pkey);
+
+		if (name)
+			return name;
+	}
+#endif /* OpenSSL >= 3.0 */
+
+	return "?";
 }
 
 
@@ -6153,6 +6213,9 @@ int tls_global_set_params(void *tls_ctx,
 #endif /* OPENSSL_NO_EC */
 #endif /* OPENSSL_IS_BORINGSSL */
 	}
+
+	if (openssl_set_sigalgs(ssl_ctx, NULL, params->openssl_sigalgs) < 0)
+		return -1;
 
 #ifdef SSL_OP_NO_TICKET
 	if (params->flags & TLS_CONN_DISABLE_SESSION_TICKET)

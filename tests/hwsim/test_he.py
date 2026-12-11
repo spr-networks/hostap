@@ -116,6 +116,23 @@ def test_he_spr_params(dev, apdev):
         raise Exception("STATUS did not indicate ieee80211ax=1")
     dev[0].connect("he", key_mgmt="NONE", scan_freq="2412")
 
+def test_he_spr_zero_offsets(dev, apdev):
+    """HE AP spatial reuse parameters with zero offsets"""
+    params = {"ssid": "he-zero-offsets",
+              "ieee80211ax": "1",
+              "he_spr_sr_control": "12",
+              "he_spr_non_srg_obss_pd_max_offset": "0",
+              "he_spr_srg_obss_pd_min_offset": "0",
+              "he_spr_srg_obss_pd_max_offset": "0",
+              "he_spr_srg_bss_colors": "1 2 10 63",
+              "he_spr_srg_partial_bssid": "0 1 3 63",
+              "he_oper_chwidth": "0",
+              "he_oper_centr_freq_seg0_idx": "1",
+              "he_oper_centr_freq_seg1_idx": "0"}
+    hapd = hostapd.add_ap(apdev[0], params)
+    if hapd.get_status_field("ieee80211ax") != "1":
+        raise Exception("STATUS did not indicate ieee80211ax=1")
+
 def he_supported():
     cmd = subprocess.Popen(["iw", "reg", "get"], stdout=subprocess.PIPE)
     out, err = cmd.communicate()
@@ -1191,7 +1208,6 @@ def test_he_6ghz(dev, apdev):
         hapd = hostapd.add_ap(apdev[0], params, set_channel=False)
         bssid = apdev[0]['bssid']
 
-        dev[0].set("sae_groups", "")
         dev[0].connect("he", sae_password="password", key_mgmt="SAE",
                        ieee80211w="2", scan_freq="5975")
         hwsim_utils.test_connectivity(dev[0], hapd)
@@ -1247,7 +1263,6 @@ def test_he_6ghz_auto_security(dev, apdev):
         hapd = hostapd.add_ap(apdev[0], params, set_channel=False)
         bssid = apdev[0]['bssid']
 
-        dev[0].set("sae_groups", "")
         dev[0].connect("he", psk="password", key_mgmt="SAE WPA-PSK",
                        ieee80211w="1", scan_freq="5975")
         status = dev[0].get_status()
@@ -1315,7 +1330,6 @@ def he_6ghz_acs(dev, apdev, op_class, bw):
         if bw == 20 and int(sec) != 0:
             raise Exception("Secondary channel set")
 
-        dev[0].set("sae_groups", "")
         dev[0].connect("he", sae_password="password", key_mgmt="SAE",
                        ieee80211w="2", scan_freq=freq)
         hwsim_utils.test_connectivity(dev[0], hapd)
@@ -1688,7 +1702,6 @@ def test_he_6ghz_reg(dev, apdev):
         hapd = hostapd.add_ap(apdev[0], params, set_channel=False)
 
         dev[0].set("sae_pwe", "1")
-        dev[0].set("sae_groups", "")
         dev[0].connect(ssid, sae_password="password", key_mgmt="SAE",
                        ieee80211w="2", scan_freq=str(freq))
         hapd.wait_sta()
@@ -1911,7 +1924,6 @@ def he_6ghz_incumbt_sig_intf(dev, apdev, ch_params, bitmap, expectation):
         bssid = apdev[0]['bssid']
 
         dev[0].set("sae_pwe", "1")
-        dev[0].set("sae_groups", "")
         dev[0].connect("he_incumbt_sig_intf", sae_password="password",
                        key_mgmt="SAE", ieee80211w="2", scan_freq="6195")
         hapd.wait_sta()
@@ -1989,7 +2001,6 @@ def he_6ghz_incumbt_sig_intf_bw_reduction(dev, apdev, ch_params, bitmap,
         bssid = apdev[0]['bssid']
 
         dev[0].set("sae_pwe", "1")
-        dev[0].set("sae_groups", "")
         dev[0].connect("he_incumbt_sig_intf", sae_password="password",
                        key_mgmt="SAE", ieee80211w="2", scan_freq="6195")
         hapd.wait_sta()

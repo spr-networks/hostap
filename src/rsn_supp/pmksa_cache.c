@@ -130,6 +130,10 @@ static void pmksa_cache_reauth(void *eloop_ctx, void *timeout_ctx)
 {
 	struct rsn_pmksa_cache *pmksa = eloop_ctx;
 
+	wpa_printf(MSG_DEBUG,
+		   "RSN: pmksa_cache_reauth() fired, sm=%p cur_pmksa=%p",
+		   pmksa->sm, pmksa->sm ? pmksa->sm->cur_pmksa : NULL);
+
 	if (!pmksa->sm)
 		return;
 
@@ -200,9 +204,12 @@ static void pmksa_cache_set_expiration(struct rsn_pmksa_cache *pmksa)
 	    (!wpa_key_mgmt_sae(entry->akmp) ||
 	     (pmksa->sm->driver_bss_selection &&
 	      !entry->sae_reauth_scheduled))) {
-		sec = pmksa->pmksa->reauth_time - now.sec;
+		sec = entry->reauth_time - now.sec;
 		if (sec < 0)
 			sec = 0;
+		wpa_printf(MSG_DEBUG,
+			   "RSN: scheduling pmksa_cache_reauth() in %d seconds for "
+			   MACSTR, sec, MAC2STR(entry->aa));
 		eloop_register_timeout(sec, 0, pmksa_cache_reauth, pmksa,
 				       NULL);
 	}
@@ -215,11 +222,14 @@ static void pmksa_cache_set_expiration(struct rsn_pmksa_cache *pmksa)
  * @aa: Authenticator address
  * @spa: Supplicant address
  * @pmkid: Buffer for the derived PMKID (PMKID_LEN bytes)
+ * @hash: Hash algorithm to use in the PMKID derivation or
+ *	%RSN_HASH_NOT_SPECIFIED to derive it from the AKMP
  *
  * Derives the PMKID using the appropriate method for the entry's AKMP.
  */
 void pmksa_cache_derive_pmkid(const struct rsn_pmksa_cache_entry *entry,
-			      const u8 *aa, const u8 *spa, u8 *pmkid)
+			      const u8 *aa, const u8 *spa, u8 *pmkid,
+			      enum rsn_hash_alg hash)
 {
 	if (entry->akmp == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192)
 		rsn_pmkid_suite_b_192(entry->kck, entry->kck_len,
@@ -229,7 +239,7 @@ void pmksa_cache_derive_pmkid(const struct rsn_pmksa_cache_entry *entry,
 				  aa, spa, pmkid);
 	else
 		rsn_pmkid(entry->pmk, entry->pmk_len, aa, spa, pmkid,
-			  entry->akmp);
+			  entry->akmp, hash);
 }
 
 
@@ -258,7 +268,7 @@ struct rsn_pmksa_cache_entry *
 pmksa_cache_add(struct rsn_pmksa_cache *pmksa, const u8 *pmk, size_t pmk_len,
 		const u8 *pmkid, const u8 *kck, size_t kck_len,
 		const u8 *aa, const u8 *spa, void *network_ctx, int akmp,
-		const u8 *cache_id, u16 auth_alg)
+		const u8 *cache_id, u16 auth_alg, enum rsn_hash_alg hash)
 {
 	struct rsn_pmksa_cache_entry *entry;
 	struct os_reltime now;
@@ -274,6 +284,12 @@ pmksa_cache_add(struct rsn_pmksa_cache *pmksa, const u8 *pmk, size_t pmk_len,
 	if (wpa_key_mgmt_suite_b(akmp) && !kck)
 		return NULL;
 
+	if (pmksa->sm && pmksa->sm->disable_pmksa_caching) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: PMKSA caching disabled - skip adding PMKSA cache entry");
+		return NULL;
+	}
+
 	entry = os_zalloc(sizeof(*entry));
 	if (entry == NULL)
 		return NULL;
@@ -286,7 +302,7 @@ pmksa_cache_add(struct rsn_pmksa_cache *pmksa, const u8 *pmk, size_t pmk_len,
 	if (pmkid)
 		os_memcpy(entry->pmkid, pmkid, PMKID_LEN);
 	else
-		pmksa_cache_derive_pmkid(entry, aa, spa, entry->pmkid);
+		pmksa_cache_derive_pmkid(entry, aa, spa, entry->pmkid, hash);
 	os_get_reltime(&now);
 	if (pmksa->sm) {
 		pmk_lifetime = pmksa->sm->dot11RSNAConfigPMKLifetime;
@@ -357,6 +373,13 @@ pmksa_cache_add_entry(struct rsn_pmksa_cache *pmksa,
 		      struct rsn_pmksa_cache_entry *entry)
 {
 	struct rsn_pmksa_cache_entry *pos, *prev;
+
+	if (pmksa->sm && pmksa->sm->disable_pmksa_caching) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: PMKSA caching disabled - skip adding PMKSA cache entry");
+		_pmksa_cache_free_entry(entry);
+		return NULL;
+	}
 
 	/* Replace an old entry for the same Authenticator (if found) with the
 	 * new entry */
@@ -463,6 +486,43 @@ pmksa_cache_add_entry(struct rsn_pmksa_cache *pmksa,
 
 
 /**
+ * pmksa_cache_update_pmkid - Update the PMKID of an existing PMKSA cache entry
+ * @pmksa: Pointer to PMKSA cache data
+ * @entry: PMKSA cache entry to update
+ * @pmkid: New PMKID
+ *
+ * Replace the PMKID of an existing entry (e.g., with the one derived for PMKID
+ * privacy) and refresh the driver and the external listeners so that the new
+ * PMKID is used for the next PMKSA caching attempt.
+ */
+void pmksa_cache_update_pmkid(struct rsn_pmksa_cache *pmksa,
+			      struct rsn_pmksa_cache_entry *entry,
+			      const u8 *pmkid)
+{
+	if (os_memcmp(entry->pmkid, pmkid, PMKID_LEN) == 0)
+		return;
+
+	if (pmksa->sm)
+		wpa_sm_remove_pmkid(pmksa->sm, entry->network_ctx, entry->aa,
+				    entry->pmkid,
+				    entry->fils_cache_id_set ?
+				    entry->fils_cache_id : NULL);
+
+	os_memcpy(entry->pmkid, pmkid, PMKID_LEN);
+	wpa_printf(MSG_DEBUG, "RSN: Updated PMKID of PMKSA cache entry for "
+		   MACSTR, MAC2STR(entry->aa));
+
+	if (!pmksa->sm)
+		return;
+
+	if (pmksa->notify_cb)
+		pmksa->notify_cb(entry, pmksa->ctx);
+
+	pmksa_cache_add_to_driver(pmksa, entry);
+}
+
+
+/**
  * pmksa_cache_flush - Flush PMKSA cache entries for a specific network
  * @pmksa: Pointer to PMKSA cache data from pmksa_cache_init()
  * @network_ctx: Network configuration context or %NULL to flush all entries
@@ -483,12 +543,71 @@ void pmksa_cache_flush(struct rsn_pmksa_cache *pmksa, void *network_ctx,
 	while (entry) {
 		if ((entry->network_ctx == network_ctx ||
 		     network_ctx == NULL) &&
+		    (!addr || ether_addr_equal(entry->aa, addr)) &&
 		    (pmk == NULL ||
 		     (pmk_len == entry->pmk_len &&
 		      os_memcmp(pmk, entry->pmk, pmk_len) == 0)) &&
 		    (!external_only || entry->external)) {
 			wpa_printf(MSG_DEBUG, "RSN: Flush PMKSA cache entry "
 				   "for " MACSTR, MAC2STR(entry->aa));
+			if (prev)
+				prev->next = entry->next;
+			else
+				pmksa->pmksa = entry->next;
+			tmp = entry;
+			entry = entry->next;
+			pmksa_cache_free_entry(pmksa, tmp, PMKSA_FREE);
+			removed++;
+		} else {
+			prev = entry;
+			entry = entry->next;
+		}
+	}
+	if (removed)
+		pmksa_cache_set_expiration(pmksa);
+}
+
+
+/**
+ * pmksa_cache_update_spa - Update SPA of PMKSA entries after MAC address change
+ * @pmksa: Pointer to PMKSA cache data from pmksa_cache_init()
+ * @network_ctx: Network configuration context
+ * @spa: New supplicant address
+ * @flush_others: Whether to flush the entries that cannot be updated
+ *
+ * PMKSA entries for which PMKSA caching privacy (IEEE Std 802.11bi-2026,
+ * 12.16.7) was negotiated with the AP use an anonymized PMKID. Such entries can
+ * be used with a new (randomized) MAC address without allowing the STA to be
+ * tracked based on the PMKID, so update the SPA of these entries to the new
+ * address. The other entries of the network are flushed if requested.
+ */
+void pmksa_cache_update_spa(struct rsn_pmksa_cache *pmksa, void *network_ctx,
+			    const u8 *spa, bool flush_others)
+{
+	struct rsn_pmksa_cache_entry *entry, *prev = NULL, *tmp;
+	int removed = 0;
+
+	entry = pmksa->pmksa;
+	while (entry) {
+		if (entry->network_ctx != network_ctx) {
+			prev = entry;
+			entry = entry->next;
+			continue;
+		}
+
+		if (entry->pmksa_caching_privacy) {
+			wpa_printf(MSG_DEBUG,
+				   "RSN: Update SPA of PMKSA cache entry for AA "
+				   MACSTR " from " MACSTR " to " MACSTR,
+				   MAC2STR(entry->aa), MAC2STR(entry->spa),
+				   MAC2STR(spa));
+			os_memcpy(entry->spa, spa, ETH_ALEN);
+			prev = entry;
+			entry = entry->next;
+		} else if (flush_others) {
+			wpa_printf(MSG_DEBUG,
+				   "RSN: Flush PMKSA cache entry for " MACSTR,
+				   MAC2STR(entry->aa));
 			if (prev)
 				prev->next = entry->next;
 			else
@@ -582,7 +701,8 @@ pmksa_cache_clone_entry(struct rsn_pmksa_cache *pmksa,
 				    old_entry->network_ctx, old_entry->akmp,
 				    old_entry->fils_cache_id_set ?
 				    old_entry->fils_cache_id : NULL,
-				    old_entry->auth_alg);
+				    old_entry->auth_alg,
+				    RSN_HASH_NOT_SPECIFIED);
 	if (new_entry == NULL)
 		return NULL;
 
@@ -674,6 +794,8 @@ struct rsn_pmksa_cache_entry * pmksa_cache_get_current(struct wpa_sm *sm)
 {
 	if (sm == NULL)
 		return NULL;
+	if (sm->disable_pmksa_caching)
+		return NULL;
 	return sm->cur_pmksa;
 }
 
@@ -714,6 +836,12 @@ int pmksa_cache_set_current(struct wpa_sm *sm, const u8 *pmkid,
 	wpa_printf(MSG_DEBUG, "RSN: PMKSA cache search - network_ctx=%p "
 		   "try_opportunistic=%d akmp=0x%x",
 		   network_ctx, try_opportunistic, akmp);
+	if (sm->disable_pmksa_caching) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: PMKSA caching disabled - skip cache search");
+		sm->cur_pmksa = NULL;
+		return -1;
+	}
 	if (pmkid)
 		wpa_hexdump(MSG_DEBUG, "RSN: Search for PMKID",
 			    pmkid, PMKID_LEN);
@@ -773,6 +901,10 @@ int pmksa_cache_set_current(struct wpa_sm *sm, const u8 *pmkid,
 
 		wpa_hexdump(MSG_DEBUG, "RSN: PMKSA cache entry found - PMKID",
 			    sm->cur_pmksa->pmkid, PMKID_LEN);
+		wpa_printf(MSG_DEBUG,
+			   "RSN: pmksa_cache_set_current() re-arming expiration/reauth timers for "
+			   MACSTR, MAC2STR(sm->cur_pmksa->aa));
+		pmksa_cache_set_expiration(pmksa);
 		return 0;
 	}
 	wpa_printf(MSG_DEBUG, "RSN: No PMKSA cache entry found");
@@ -956,7 +1088,7 @@ struct rsn_pmksa_cache_entry *
 pmksa_cache_add(struct rsn_pmksa_cache *pmksa, const u8 *pmk, size_t pmk_len,
 		const u8 *pmkid, const u8 *kck, size_t kck_len,
 		const u8 *aa, const u8 *spa, void *network_ctx, int akmp,
-		const u8 *cache_id, u16 auth_alg)
+		const u8 *cache_id, u16 auth_alg, enum rsn_hash_alg hash)
 {
 	return NULL;
 }
@@ -982,8 +1114,21 @@ void pmksa_cache_flush(struct rsn_pmksa_cache *pmksa, void *network_ctx,
 }
 
 
+void pmksa_cache_update_spa(struct rsn_pmksa_cache *pmksa, void *network_ctx,
+			    const u8 *spa, bool flush_others)
+{
+}
+
+
 void pmksa_cache_remove(struct rsn_pmksa_cache *pmksa,
 			struct rsn_pmksa_cache_entry *entry)
+{
+}
+
+
+void pmksa_cache_update_pmkid(struct rsn_pmksa_cache *pmksa,
+			      struct rsn_pmksa_cache_entry *entry,
+			      const u8 *pmkid)
 {
 }
 

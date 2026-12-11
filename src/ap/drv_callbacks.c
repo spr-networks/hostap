@@ -327,6 +327,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 	size_t ielen;
 	u8 buf[sizeof(struct ieee80211_mgmt) + 1024];
 	u8 *p = buf;
+	u8 *end = p + sizeof(buf);
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 	int status = WLAN_STATUS_SUCCESS;
 	const u8 *p2p_dev_addr = NULL;
@@ -425,7 +426,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 
 	if (hapd->conf->wpa && check_sa_query_need(hapd, sta)) {
 		status = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
-		p = hostapd_eid_assoc_comeback_time(hapd, sta, p);
+		p = hostapd_eid_assoc_comeback_time(hapd, sta, p, end);
 		hostapd_sta_assoc(hapd, addr, reassoc, status, buf, p - buf);
 
 		return 0;
@@ -1048,31 +1049,48 @@ static void hostapd_remove_sta(struct hostapd_data *hapd, struct sta_info *sta)
 
 
 #ifdef CONFIG_IEEE80211BE
-void hostapd_notif_disassoc_mld(struct hostapd_data *assoc_hapd,
+void hostapd_notif_disassoc_mld(struct hostapd_data *hapd,
 				struct sta_info *sta, const u8 *addr)
 {
-	unsigned int i;
-	struct hostapd_data *tmp_hapd;
-	struct hapd_interfaces *interfaces = assoc_hapd->iface->interfaces;
+	struct hostapd_data *tmp_hapd, *assoc_hapd;
+	struct sta_info *assoc_sta;
 
-	/* Remove STA entry in non-assoc links */
-	for (i = 0; i < interfaces->count; i++) {
-		struct sta_info *tmp_sta;
+	if (!sta) {
+		for_each_mld_link(tmp_hapd, hapd) {
+			if (tmp_hapd == hapd)
+				continue;
 
-		tmp_hapd = interfaces->iface[i]->bss[0];
-
-		if (!tmp_hapd->conf->mld_ap ||
-		    assoc_hapd == tmp_hapd ||
-		    !hostapd_is_ml_partner(assoc_hapd, tmp_hapd))
-			continue;
-
-		tmp_sta = ap_get_sta(tmp_hapd, addr);
-		if (tmp_sta)
-			ap_free_sta(tmp_hapd, tmp_sta);
+			sta = ap_get_sta(tmp_hapd, addr);
+			if (sta) {
+				hapd = tmp_hapd;
+				break;
+			}
+		}
 	}
 
+	if (!sta) {
+		wpa_printf(MSG_DEBUG,
+			   "Disassociation notification for unknown STA "
+			   MACSTR, MAC2STR(addr));
+		return;
+	}
+
+	if (!ap_sta_is_mld(hapd, sta))
+		return hostapd_remove_sta(hapd, sta);
+
+	assoc_sta = hostapd_handle_partner_links(hapd, sta, &assoc_hapd,
+						 ap_free_partner_sta, NULL);
+	if (!assoc_sta) {
+		wpa_printf(MSG_DEBUG,
+			   "Assoc link not found for STA " MACSTR,
+			   MAC2STR(addr));
+		return;
+	}
+
+	wpa_printf(MSG_DEBUG, "Remove sta %p in assoc_hapd %p", assoc_sta,
+		   assoc_hapd);
 	/* Remove STA in assoc link */
-	hostapd_remove_sta(assoc_hapd, sta);
+	hostapd_remove_sta(assoc_hapd, assoc_sta);
 }
 #endif /* CONFIG_IEEE80211BE */
 
@@ -1098,50 +1116,12 @@ void hostapd_notif_disassoc(struct hostapd_data *hapd, const u8 *addr)
 		       HOSTAPD_LEVEL_INFO, "disassociated");
 
 	sta = ap_get_sta(hapd, addr);
+
 #ifdef CONFIG_IEEE80211BE
-	if (hostapd_is_multiple_link_mld(hapd)) {
-		struct hostapd_data *assoc_hapd;
-		unsigned int i;
-
-		if (!sta) {
-			/* Find non-MLO cases from any of the affiliated AP
-			 * links. */
-			for (i = 0; i < hapd->iface->interfaces->count; ++i) {
-				struct hostapd_iface *h =
-					hapd->iface->interfaces->iface[i];
-				struct hostapd_data *h_hapd = h->bss[0];
-				struct hostapd_bss_config *hconf = h_hapd->conf;
-
-				if (!hconf->mld_ap ||
-				    !hostapd_is_ml_partner(hapd, h_hapd))
-					continue;
-
-				sta = ap_get_sta(h_hapd, addr);
-				if (sta) {
-					if (!sta->mld_info.mld_sta) {
-						hapd = h_hapd;
-						goto legacy;
-					}
-					break;
-				}
-			}
-		} else if (!sta->mld_info.mld_sta) {
-			goto legacy;
-		}
-		if (!sta) {
-			wpa_printf(MSG_DEBUG,
-			   "Disassociation notification for unknown STA "
-			   MACSTR, MAC2STR(addr));
-			return;
-		}
-		sta = hostapd_ml_get_assoc_sta(hapd, sta, &assoc_hapd);
-		if (sta)
-			hostapd_notif_disassoc_mld(assoc_hapd, sta, addr);
-		return;
-	}
-
-legacy:
+	if (hostapd_is_multiple_link_mld(hapd))
+		return hostapd_notif_disassoc_mld(hapd, sta, addr);
 #endif /* CONFIG_IEEE80211BE */
+
 	if (sta == NULL) {
 		wpa_printf(MSG_DEBUG,
 			   "Disassociation notification for unknown STA "
@@ -1972,6 +1952,28 @@ static void hostapd_rx_from_unknown_sta(struct hostapd_data *hapd,
 }
 
 
+#ifdef CONFIG_NAN_USD
+static bool is_nan_sdf(const u8 *frame, size_t len)
+{
+	const struct ieee80211_mgmt *mgmt;
+	u16 fc;
+
+	mgmt = (const struct ieee80211_mgmt *) frame;
+	fc = le_to_host16(mgmt->frame_control);
+	return WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
+		WLAN_FC_GET_STYPE(fc) == WLAN_FC_STYPE_ACTION &&
+		len >= IEEE80211_HDRLEN + 6 &&
+		mgmt->u.action.category == WLAN_ACTION_PUBLIC &&
+		mgmt->u.action.u.vs_public_action.action ==
+		WLAN_PA_VENDOR_SPECIFIC &&
+		WPA_GET_BE24(mgmt->u.action.u.vs_public_action.oui) ==
+		OUI_WFA &&
+		mgmt->u.action.u.vs_public_action.variable[0] ==
+		NAN_SDF_OUI_TYPE;
+}
+#endif /* CONFIG_NAN_USD */
+
+
 static int hostapd_mgmt_rx(struct hostapd_data *hapd, struct rx_mgmt *rx_mgmt)
 {
 	struct hostapd_iface *iface;
@@ -2010,14 +2012,30 @@ static int hostapd_mgmt_rx(struct hostapd_data *hapd, struct rx_mgmt *rx_mgmt)
 	if (!hapd) {
 		u16 fc = le_to_host16(hdr->frame_control);
 
+#ifdef CONFIG_NAN_USD
+		/* Unicast NAN SDFs may use a cluster ID instead of the BSSID.
+		 */
+		if (is_nan_sdf(rx_mgmt->frame, rx_mgmt->frame_len)) {
+			unsigned int i;
+
+			for (i = 0; i < iface->num_bss; i++) {
+				if (ether_addr_equal(hdr->addr1,
+						     iface->bss[i]->own_addr)) {
+					hapd = iface->bss[i];
+					break;
+				}
+			}
+		}
+#endif /* CONFIG_NAN_USD */
+
 		/*
 		 * Drop frames to unknown BSSIDs except for Beacon frames which
 		 * could be used to update neighbor information.
 		 */
-		if (WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
+		if (!hapd && WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
 		    WLAN_FC_GET_STYPE(fc) == WLAN_FC_STYPE_BEACON)
 			hapd = iface->bss[0];
-		else
+		else if (!hapd)
 			return 0;
 	}
 
@@ -2695,6 +2713,18 @@ void wpa_supplicant_event(void *ctx, enum wpa_event_type event,
 					data->eapol_tx_status.link_id);
 		break;
 	case EVENT_DRIVER_CLIENT_POLL_OK:
+#ifdef CONFIG_IEEE80211BE
+		if (hapd->conf->mld_ap &&
+		    !ap_get_sta(hapd, data->client_poll.addr)) {
+			struct hostapd_data *p_hapd;
+
+			p_hapd = hostapd_find_by_sta(hapd->iface,
+						     data->client_poll.addr,
+						     false, NULL);
+			if (p_hapd)
+				hapd = p_hapd;
+		}
+#endif /* CONFIG_IEEE80211BE */
 		hostapd_client_poll_ok(hapd, data->client_poll.addr);
 		break;
 	case EVENT_RX_FROM_UNKNOWN:

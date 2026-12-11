@@ -994,6 +994,7 @@ static void wiphy_info_nan_capa_handler(struct wpa_driver_capa *capa,
 		nan_capa_policy[NL80211_NAN_CAPABILITIES_MAX + 1] = {
 		[NL80211_NAN_CAPA_CONFIGURABLE_SYNC] = { .type = NLA_FLAG },
 		[NL80211_NAN_CAPA_USERSPACE_DE] = { .type = NLA_FLAG },
+		[NL80211_NAN_CAPA_INSTANT_COMM] = { .type = NLA_FLAG },
 	};
 	struct nlattr *tb_nan_capa[NL80211_NAN_CAPABILITIES_MAX + 1];
 	static struct nla_policy
@@ -1050,6 +1051,13 @@ static void wiphy_info_nan_capa_handler(struct wpa_driver_capa *capa,
 			   "nl80211: NAN user space DE is supported");
 		capa->nan_capa.drv_flags |=
 			WPA_DRIVER_FLAGS_NAN_SUPPORT_USERSPACE_DE;
+	}
+
+	if (tb_nan_capa[NL80211_NAN_CAPA_INSTANT_COMM]) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: NAN instant communication is supported");
+		capa->nan_capa.drv_flags |=
+			WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM;
 	}
 
 	if (tb_nan_capa[NL80211_NAN_CAPA_MAX_CHANNEL_SWITCH_TIME])
@@ -1835,6 +1843,39 @@ static int features_info_handler(struct nl_msg *msg, void *arg)
 			QCA_WLAN_VENDOR_ATTR_MAX_CONCURRENT_CHANNELS_5_0_BAND];
 		if (attr)
 			info->capa->max_conc_chan_5_0 = nla_get_u32(attr);
+
+		attr = tb_vendor[QCA_WLAN_VENDOR_ATTR_SUPPORTED_SEC_PROFILES];
+		if (attr) {
+			const u8 *profiles = nla_data(attr);
+			size_t max_len, len, i;
+
+			max_len = sizeof(info->capa->supported_sec_profiles);
+			len = nla_len(attr);
+			if (len > max_len) {
+				wpa_printf(MSG_DEBUG,
+					   "nl80211: Truncate security profile bitmap from the driver (len %zu > %zu)",
+					   len, max_len);
+				len = max_len;
+			}
+			wpa_hexdump(MSG_DEBUG,
+				    "nl80211: Driver supported security profile bitmap",
+				    profiles, len);
+			os_memcpy(info->capa->supported_sec_profiles, profiles,
+				  len);
+
+			/*
+			 * Indicate generic support for security profiles only
+			 * if at least one security profile is marked as
+			 * supported.
+			 */
+			for (i = 0; i < len; i++) {
+				if (profiles[i]) {
+					info->capa->flags2 |=
+						WPA_DRIVER_FLAGS2_SECURITY_PROFILE;
+					break;
+				}
+			}
+		}
 	}
 
 	return NL_SKIP;
@@ -1972,7 +2013,9 @@ int wpa_driver_nl80211_capa(struct wpa_driver_nl80211_data *drv)
 			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA256 |
 			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA384 |
 			WPA_DRIVER_CAPA_KEY_MGMT_OWE |
-			WPA_DRIVER_CAPA_KEY_MGMT_DPP;
+			WPA_DRIVER_CAPA_KEY_MGMT_DPP |
+			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_PQC |
+			WPA_DRIVER_CAPA_KEY_MGMT_FT_802_1X_PQC;
 
 		if (drv->capa.enc & (WPA_DRIVER_CAPA_ENC_CCMP_256 |
 				     WPA_DRIVER_CAPA_ENC_GCMP_256))
@@ -3144,11 +3187,9 @@ static int nl80211_set_regulatory_flags(struct wpa_driver_nl80211_data *drv,
 		return -ENOMEM;
 
 	nl80211_cmd(drv, msg, 0, NL80211_CMD_GET_REG);
-	if (drv->capa.flags & WPA_DRIVER_FLAGS_SELF_MANAGED_REGULATORY) {
-		if (nla_put_u32(msg, NL80211_ATTR_WIPHY, drv->wiphy_idx)) {
-			nlmsg_free(msg);
-			return -1;
-		}
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, drv->wiphy_idx)) {
+		nlmsg_free(msg);
+		return -1;
 	}
 
 	return send_and_recv_resp(drv, msg, nl80211_get_reg, results);

@@ -5791,6 +5791,38 @@ dbus_bool_t wpas_dbus_getter_bss_age(
 
 
 /**
+ * wpas_dbus_getter_bss_time_zone - Return the time zone advertised by the BSS
+ * @iter: Pointer to incoming dbus message iter
+ * @error: Location to store error on failure
+ * @user_data: Function specific data
+ * Returns: TRUE on success, FALSE on failure
+ *
+ * Getter for "TimeZone" property. Returns the Time Zone element contents in
+ * IEEE Std 1003.1 TZ environment variable format, or an empty string if the
+ * BSS does not advertise a (printable ASCII) time zone.
+ */
+dbus_bool_t wpas_dbus_getter_bss_time_zone(
+	const struct wpa_dbus_property_desc *property_desc,
+	DBusMessageIter *iter, DBusError *error, void *user_data)
+{
+	struct bss_handler_args *args = user_data;
+	struct wpa_bss *res;
+	char tz[256];
+	const char *str = tz;
+
+	res = get_bss_helper(args, error, __func__);
+	if (!res)
+		return FALSE;
+
+	if (wpa_bss_get_time_zone(res, tz, sizeof(tz)) < 0)
+		tz[0] = '\0';
+
+	return wpas_dbus_simple_property_getter(iter, DBUS_TYPE_STRING, &str,
+						error);
+}
+
+
+/**
  * wpas_dbus_getter_bss_anqp - Return all the ANQP fields of a BSS
  * @iter: Pointer to incoming dbus message iter
  * @error: Location to store error on failure
@@ -6664,7 +6696,7 @@ DBusMessage * wpas_dbus_handler_nan_cancel_publish(DBusMessage *message,
 	}
 
 	wpa_printf(MSG_DEBUG, "dbus: NANCancelPublish: id=%u", publish_id);
-	nan_de_cancel_publish(wpa_s->nan_de, publish_id);
+	wpas_nan_cancel_publish(wpa_s, publish_id);
 	return NULL;
 }
 
@@ -6728,7 +6760,7 @@ DBusMessage * wpas_dbus_handler_nan_update_publish(DBusMessage *message,
 	if (publish_id < 0)
 		goto fail;
 
-	if (nan_de_update_publish(wpa_s->nan_de, publish_id, ssi) < 0)
+	if (wpas_nan_update_publish(wpa_s, publish_id, ssi) < 0)
 		reply = wpas_dbus_error_unknown_error(
 			message, "error updating NAN USD publish ssi");
 
@@ -6927,7 +6959,7 @@ wpas_dbus_handler_nan_cancel_subscribe(DBusMessage *message,
 	}
 
 	wpa_printf(MSG_DEBUG, "dbus: NANCancelSubscribe: id=%u", subscribe_id);
-	nan_de_cancel_subscribe(wpa_s->nan_de, subscribe_id);
+	wpas_nan_cancel_subscribe(wpa_s, subscribe_id);
 	return NULL;
 }
 

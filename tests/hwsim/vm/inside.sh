@@ -1,8 +1,23 @@
 #!/bin/sh
 
+# Work around uutils/Rust coreutils argv[0] check since this script is running
+# as the init process and /proc/self/exe mapping breaks the checks.
+if which busybox; then
+    MKDIR="busybox mkdir"
+    LN="busybox ln"
+else
+    MKDIR="mkdir"
+    LN="ln"
+fi
+
+test -f $TESTDIR/vm/vm-config && . $TESTDIR/vm/vm-config
+if [ -z "$IODEV" ]; then
+    IODEV=ttyS0
+fi
+
 # keep old /etc
 mount tmpfs -t tmpfs /tmp
-mkdir /tmp/etc
+$MKDIR /tmp/etc
 mount --bind /etc /tmp/etc
 # mount all kinds of things
 mount tmpfs -t tmpfs /etc
@@ -12,19 +27,19 @@ mount tmpfs -t tmpfs /dev
 # /var/run is expected to be a symlink to /run
 mount tmpfs -t tmpfs /var
 mount tmpfs -t tmpfs /run
-ln -s /run /var/run
+$LN -s /run /var/run
 mount proc -t proc /proc
 mount sysfs -t sysfs /sys
 # needed for tracing
 mount debugfs -t debugfs /sys/kernel/debug
 mount tracefs -t tracefs /sys/kernel/tracing
 
-mkdir /tmp/wireshark-share
+$MKDIR /tmp/wireshark-share
 mount --bind /usr/share/wireshark /tmp/wireshark-share
 mount tmpfs -t tmpfs /usr/share/wireshark
 
 # for inside telnet
-mkdir /dev/pts
+$MKDIR /dev/pts
 mount devpts -t devpts /dev/pts
 
 export PATH=/usr/sbin:$PATH
@@ -45,6 +60,7 @@ iw reg reload || true
 
 # create /dev entries we need
 mknod -m 660 /dev/ttyS0 c 4 64
+mknod -m 660 /dev/ttyAMA0 c 204 64
 mknod -m 666 /dev/ptmx c 5 2
 mknod -m 660 /dev/random c 1 8
 mknod -m 660 /dev/urandom c 1 9
@@ -52,19 +68,19 @@ mknod -m 666 /dev/null c 1 3
 mknod -m 666 /dev/kmsg c 1 11
 test -f /sys/class/misc/rfkill/dev && \
 	mknod -m 660 /dev/rfkill c $(cat /sys/class/misc/rfkill/dev | tr ':' ' ')
-ln -s /proc/self/fd/0 /dev/stdin
-ln -s /proc/self/fd/1 /dev/stdout
-ln -s /proc/self/fd/2 /dev/stderr
+$LN -s /proc/self/fd/0 /dev/stdin
+$LN -s /proc/self/fd/1 /dev/stdout
+$LN -s /proc/self/fd/2 /dev/stderr
 
 # pretend we've initialized the RNG, we don't care here
 # about the actual quality of the randomness. The ioctl
 # is RNDADDTOENTCNT (at least on x86).
 PYTHONHASHSEED=0 python3 -c 'import fcntl; fd=open("/dev/random", "w"); fcntl.ioctl(fd.fileno(), 0x40045201, b"\x00\x01\x00\x00")'
 
-echo "VM has started up" > /dev/ttyS0
+echo "VM has started up" > /dev/$IODEV
 
 # create stub sudo - everything runs as uid 0
-mkdir /tmp/bin
+$MKDIR /tmp/bin
 cat > /tmp/bin/sudo << EOF
 #!/bin/bash
 
@@ -104,13 +120,13 @@ http            80/udp          www www-http
 EOF
 
 # we may need /etc/alternatives, at least on Debian-based systems
-ln -s /tmp/etc/alternatives /etc/
+$LN -s /tmp/etc/alternatives /etc/
 
 # local network is needed for some tests
 ip link set lo up
 
 # create logs mountpoint and mount the logshare
-mkdir /tmp/logs
+$MKDIR /tmp/logs
 if grep -q rootfstype=hostfs /proc/cmdline; then
     mount -t hostfs none /tmp/logs -o hostfs=$LOGDIR || \
     mount -t hostfs none /tmp/logs -o $LOGDIR || exit 2
@@ -119,7 +135,7 @@ else
 fi
 
 # allow access to any outside directory (e.g. /tmp) we also have
-mkdir /tmp/host
+$MKDIR /tmp/host
 mount --bind / /tmp/host
 
 if [ "$TIMEWARP" = "1" ] ; then
@@ -152,11 +168,13 @@ if [ "$TELNET" = "1" ] ; then
 fi
 
 # procps 3.3.17 needs an uptime of >1s (relevant for UML time-travel)
-sleep 1
+if [ "$TIMETRAVEL" = "1" ] ; then
+    sleep 1
+fi
 
 # check if we're rebooting due to a kernel panic ...
 if grep -q 'Kernel panic' /tmp/logs/console ; then
-	echo "KERNEL CRASHED!" >/dev/ttyS0
+	echo "KERNEL CRASHED!" >/dev/$IODEV
 else
 	# finally run the tests
 	export USER=0
@@ -170,20 +188,23 @@ else
 	echo $TESTDIR/vm/uevent.sh > /sys/kernel/uevent_helper
 	COUNTRY=00 crda
 
-	mkdir -p /var/run/dbus
+	$MKDIR -p /var/run/dbus
 	touch /var/run/dbus/hwsim-test
-	chown messagebus.messagebus /var/run/dbus
+	chown messagebus:messagebus /var/run/dbus
 	dbus-daemon --config-file=$TESTDIR/vm/dbus.conf --fork
 
 	cd $TESTDIR
-	./run-all.sh --vm $(cat /tmp/host$ARGS) </dev/ttyS0 >/dev/ttyS0 2>&1
+	./run-all.sh --vm $(cat /tmp/host$ARGS) </dev/$IODEV >/dev/$IODEV 2>&1
 	if test -d /sys/kernel/debug/gcov ; then
 		cp -ar /sys/kernel/debug/gcov /tmp/logs/
 		# these are broken as they're updated while being read ...
 		find /tmp/logs/gcov/ -wholename '*kernel/gcov/*' -print0 | xargs -0 rm
 	fi
-	#bash </dev/ttyS0 >/dev/ttyS0 2>&1
+	#bash </dev/$IODEV >/dev/$IODEV 2>&1
 fi
 
 # and shut down the machine again
 halt -f -p
+# If halt happens to be the busybox one without support for -p, fall back to
+# poweroff
+poweroff -f

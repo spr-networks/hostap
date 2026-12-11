@@ -14,6 +14,9 @@
 #include "utils/list.h"
 
 struct nan_cluster_config;
+struct nan_peer;
+struct nan_pik_cache;
+struct pasn_data;
 enum nan_reason;
 struct ieee80211_mgmt;
 
@@ -34,6 +37,13 @@ enum nan_tag_type {
 	NAN_TAG_TYPE_DN,  /* Destination Nonce Tag - peer NIK */
 	NAN_TAG_TYPE_GN,  /* Group Nonce Tag       - GIK */
 	NAN_TAG_TYPE_PN,  /* Pairing Nonce Tag     - PIK-based rediscovery */
+};
+
+/* Security associations managed by Connection Management */
+enum nan_cm_sa {
+	NAN_CM_SA_NPKSA,
+	NAN_CM_SA_NM_TKSA,
+	NAN_CM_SA_ND_TKSA,
 };
 
 /*
@@ -188,6 +198,12 @@ struct nan_sched_qos {
  *     order.
  * @ndc: NDC bitmap schedule
  * @ndc_map_id: The NDC map ID
+ * @ndc_id: NDC ID to use for the schedule above; must be set by the caller
+ *     whenever @ndc is not empty
+ * @immutable: Immutable Schedule proposed in an NDP Request, if any. Must be
+ *     in the committed or conditional slots of a channel of map
+ *     @immutable_map_id.
+ * @immutable_map_id: The map ID of the Immutable Schedule
  * @sequence_id: Schedule sequence ID
  * @elems: Additional elements to be set in an element container attribute
  */
@@ -197,6 +213,9 @@ struct nan_schedule {
 	struct nan_chan_schedule chans[NAN_SCHEDULE_MAX_CHANNELS];
 	struct nan_time_bitmap ndc;
 	u8 ndc_map_id;
+	u8 ndc_id[ETH_ALEN];
+	struct nan_time_bitmap immutable;
+	u8 immutable_map_id;
 	u8 sequence_id;
 	struct wpabuf *elems;
 };
@@ -255,6 +274,8 @@ struct nan_ndp_sec_params {
  * @interface_id: The interface identifier to be used for the NDP. The interface
  *    identifier is used to derive the IPv6 link-local address as specified in
  *    Wi-Fi Aware specification v4.0, Table 90 (IPv6 Link Local TLV format).
+ * @nd_tk_rekey: With NAN_NDP_ACTION_REQ, rekey the ND-TK of the established NDP
+ *    identified by @ndp_id instead of setting up a new NDP
  */
 struct nan_ndp_params {
 	enum nan_ndp_action type;
@@ -264,6 +285,7 @@ struct nan_ndp_params {
 	struct nan_ndp_sec_params sec;
 	const u8 *ssi;
 	u16 ssi_len;
+	bool force_legacy_ndp;
 
 	union {
 		struct nan_ndp_setup_req {
@@ -286,6 +308,11 @@ struct nan_ndp_params {
 	bool sched_valid;
 	struct nan_schedule sched;
 	const u8 *interface_id;
+
+	/* Force the NDL attribute in the NDP Response to carry Continued
+	 * status. */
+	bool force_ndl_continued;
+	bool nd_tk_rekey;
 };
 
 /**
@@ -293,11 +320,13 @@ struct nan_ndp_params {
  * @op_class: Operating class
  * @channel: Control channel index
  * @pref: Channel Preference (higher is preferred). Valid values are 0-3.
+ * @tbm: Optional time bitmap; len=0 indicates all-time availability.
  */
 struct nan_channel_info {
 	u8 op_class;
 	u8 channel;
 	u8 pref;
+	struct nan_time_bitmap tbm;
 };
 
 /**
@@ -328,6 +357,8 @@ struct nan_channels {
  * @peer_gtk: Pointer to peer GTK info. NULL if peer GTK is
  *	not to be installed
  * @peer_gtk_rsc: Pointer to the peer GTK receive sequence counter
+ * @nd_tk_rekey: The ND-TK of the established NDP was rekeyed; only the new
+ *	keys are to be installed for the NDP
  */
 struct nan_ndp_connection_params {
 	struct nan_ndp_id ndp_id;
@@ -343,6 +374,7 @@ struct nan_ndp_connection_params {
 	const struct nan_gtk *local_gtk;
 	const struct nan_gtk *peer_gtk;
 	const u8 *peer_gtk_rsc;
+	bool nd_tk_rekey;
 };
 
 /**
@@ -374,6 +406,7 @@ struct nan_ndp_action_notif_params {
 
 #define NAN_MAX_MAPS 8
 #define NAN_MAX_CHAN_ENTRIES 16
+#define NAN_MAX_NDC_ADVERTISED 4
 
 /**
  * struct nan_peer_schedule - NAN peer schedule information
@@ -387,7 +420,10 @@ struct nan_ndp_action_notif_params {
  *     channel
  * @chan: Channel information
  * @tbm: Time bitmap for the channel
- * @ndc: NDC time bitmap for the map
+ * @ndc: Negotiated NDC time bitmap for the map, if any
+ * @n_ndc_advertised: Number of entries in @ndc_advertised
+ * @ndc_advertised: NDCs the peer merely advertised for the map, each with its
+ *	ID and time bitmap
  * @immutable: Immutable time bitmap for the map
  * @max_idle_period: Maximal NDL idle period in seconds that the peer indicated
  */
@@ -404,6 +440,11 @@ struct nan_peer_schedule {
 		} chans[NAN_MAX_CHAN_ENTRIES];
 
 		struct nan_time_bitmap ndc;
+		u8 n_ndc_advertised;
+		struct nan_advertised_ndc {
+			u8 id[ETH_ALEN];
+			struct nan_time_bitmap tbm;
+		} ndc_advertised[NAN_MAX_NDC_ADVERTISED];
 		struct nan_time_bitmap immutable;
 	} maps[NAN_MAX_MAPS];
 
@@ -429,6 +470,7 @@ struct nan_peer_potential_avail {
 		u8 preference;
 		u8 utilization;
 		u8 rx_nss;
+		struct nan_time_bitmap tbm;
 
 		u8 n_band_chan;
 		union pot_band_chan{
@@ -456,6 +498,9 @@ struct nan_pairing_cfg {
 	bool npk_caching;
 	bool pairing_verification;
 	u32 cipher_suites;
+	/* Supported PKBST methods, NAN_PBEA_PKBST_* */
+	u8 extended_pkbst_method;
+	bool pik_caching;
 };
 
 struct nan_config {
@@ -466,6 +511,18 @@ struct nan_config {
 
 	/* Wi-Fi Aware spec v4.0, Table 141 (Capability Info field) */
 	u8 dev_capa_ext_reg_info; /* NAN_DEV_CAPA_EXT_INFO_0_* */
+
+	/* Wi-Fi Aware R5 draft v0.0.16, Table 173, b16-b21 */
+	u8 dev_capa_ext_info_2; /* NAN_DEV_CAPA_EXT_INFO_2_* */
+
+	/* Wi-Fi Generational Info (4-8); 0 = not advertised */
+	u8 wifi_gen;
+
+	/*
+	 * Maximum Service Specific Info length for SDEA in a unicast follow-up
+	 * frame; 0 = not advertised
+	 */
+	u16 max_ssi_len;
 
 	struct nan_pairing_cfg pairing_cfg;
 	u8 nik[NAN_NIK_LEN];
@@ -607,6 +664,16 @@ struct nan_config {
 	 */
 	int (*send_naf)(void *ctx, const u8 *dst, const u8 *src,
 			const u8 *cluster_id, struct wpabuf *buf);
+
+	/**
+	 * pkr_updated - Report a Public Key Record received from a peer
+	 * @ctx: Callback context from cb_ctx
+	 * @peer_nmi: NMI address of the peer
+	 * @iik: IIK of the record
+	 * @revoked: Whether the peer revoked the record
+	 */
+	void (*pkr_updated)(void *ctx, const u8 *peer_nmi, const u8 *iik,
+			    bool revoked);
 
 	/**
 	 * is_valid_publish_id - Check if a publish instance ID is valid
@@ -798,6 +865,53 @@ struct nan_config {
 					      int *akmp);
 
 	/**
+	 * delete_npk - Delete the cached NPK of a peer
+	 * @ctx: Callback context from cb_ctx
+	 * @peer_nmi: Peer NMI address
+	 * @nik: NAN Identity Key of the peer
+	 *
+	 * Called when the NPKSA with the peer is terminated to remove the NPK
+	 * that was stored with the NIK of the peer.
+	 */
+	void (*delete_npk)(void *ctx, const u8 *peer_nmi, const u8 *nik);
+
+	/**
+	 * cm_terminated - Notify about a terminated security association
+	 * @ctx: Callback context from cb_ctx
+	 * @peer_nmi: Peer NMI address
+	 * @type: Terminated security association
+	 * @init_ndi: Initiator NDI of the ND-TKSA; NULL for other types
+	 * @resp_ndi: Responder NDI of the ND-TKSA; NULL for other types
+	 * @locally_generated: Whether the termination was initiated locally
+	 */
+	void (*cm_terminated)(void *ctx, const u8 *peer_nmi,
+			      enum nan_cm_sa type, const u8 *init_ndi,
+			      const u8 *resp_ndi, bool locally_generated);
+
+	/**
+	 * get_ndp_schedule - Get the local schedule for an NDP setup
+	 * @ctx: Callback context from cb_ctx
+	 * @params: NDP parameters; the schedule fields are filled in. The
+	 *	caller frees @params->sched.elems.
+	 * Returns: 0 on success, -1 on failure
+	 *
+	 * Used for the NDP setup of an ND-TK rekey that is not requested by
+	 * the upper layer.
+	 */
+	int (*get_ndp_schedule)(void *ctx, struct nan_ndp_params *params);
+
+	/**
+	 * cm_nd_tk_rekeyed - Notify about a completed ND-TK rekey
+	 * @ctx: Callback context from cb_ctx
+	 * @peer_nmi: Peer NMI address
+	 * @ndp_id: NDP ID
+	 * @init_ndi: Initiator NDI of the ND-TKSA
+	 * @resp_ndi: Responder NDI of the ND-TKSA
+	 */
+	void (*cm_nd_tk_rekeyed)(void *ctx, const u8 *peer_nmi, u8 ndp_id,
+				 const u8 *init_ndi, const u8 *resp_ndi);
+
+	/**
 	 * pairing_request - Notify about received pairing request
 	 * @ctx: Callback context from cb_ctx
 	 * @peer_nmi: Peer NMI address
@@ -867,17 +981,22 @@ int nan_update_config(struct nan_data *nan,
 void nan_set_cdw_overwrite(struct nan_data *nan, int map_id_2g, int map_id_5g);
 void nan_stop(struct nan_data *nan);
 void nan_flush(struct nan_data *nan);
+void nan_flush_ndps(struct nan_data *nan);
 
 int siphash_2_4(const u8 *key, const u8 *data, size_t data_len, u8 *tag);
 struct wpabuf * nan_crypto_derive_irsa_tag(const u8 *nik, size_t nik_len,
 					  const u8 *nmi_addr,
 					  const u8 *nira_nonce);
 
+struct nan_peer * nan_get_peer(struct nan_data *nan, const u8 *addr);
 int nan_add_peer(struct nan_data *nan, const u8 *addr,
 		 const u8 *a3, unsigned int freq,
 		 const u8 *device_attrs, size_t device_attrs_len);
 bool nan_peer_no_shared_cluster(struct nan_data *nan, const u8 *addr);
 bool nan_peer_nm_tk_installed(struct nan_data *nan, const u8 *addr);
+
+int nan_setup_transient_peer(struct nan_data *nan, const u8 *nmi_addr);
+
 bool nan_process_followup(struct nan_data *nan, const u8 *addr, const u8 *buf,
 			  size_t len, u8 req_instance_id, int handle);
 int nan_bootstrap_request(struct nan_data *nan, int handle,
@@ -891,6 +1010,8 @@ int nan_bootstrap_get_supported_methods(struct nan_data *nan,
 bool nan_publish_instance_id_valid(struct nan_data *nan, u8 instance_id,
 				   u8 *service_id);
 void nan_set_cluster_id(struct nan_data *nan, const u8 *cluster_id);
+const u8 * nan_get_cluster_id(struct nan_data *nan);
+int nan_send_peer_naf(struct nan_data *nan, const u8 *dst, struct wpabuf *buf);
 int nan_action_rx(struct nan_data *nan, const struct ieee80211_mgmt *mgmt,
 		  size_t len);
 int nan_tx_status(struct nan_data *nan, const u8 *dst, const u8 *data,
@@ -913,8 +1034,10 @@ int nan_peer_store_pairing_pmkid(struct nan_data *nan, const u8 *addr,
 void nan_pairing_store_sae_pmkid(struct nan_data *nan_data, const u8 *addr);
 int nan_peer_get_conn_capa(struct nan_data *nan, const u8 *addr,
 			   u16 *capa, bool *valid);
+int nan_peer_get_freq(struct nan_data *nan, const u8 *addr);
 int nan_peer_get_schedule_info(struct nan_data *nan, const u8 *addr,
 			       struct nan_peer_schedule *sched);
+int nan_peer_get_ndc_id(struct nan_data *nan, const u8 *addr, u8 *ndc_id);
 int nan_peer_dump_sched_to_buf(struct nan_peer_schedule *sched,
 			       char *buf, size_t buflen);
 int nan_peer_get_pot_avail(struct nan_data *nan, const u8 *addr,
@@ -932,25 +1055,67 @@ int nan_convert_sched_to_avail_attrs(struct nan_data *nan, u8 sequence_id,
 				     struct wpabuf *buf,
 				     bool include_potential);
 void nan_local_sched_update(struct nan_data *nan, struct nan_schedule *sched);
+void nan_send_ulw_update(struct nan_data *nan, const struct wpabuf *ulw);
 void nan_set_sched_update_pending(struct nan_data *nan, bool pending);
 void nan_set_supported_bands(struct nan_data *nan, u8 supported_bands);
+void nan_set_cm_capa(struct nan_data *nan, u8 cm_capa, bool enable);
+void nan_set_idp_twt_support(struct nan_data *nan, bool enable);
+int nan_cm_terminate(struct nan_data *nan, const u8 *addr,
+		     enum nan_cm_sa type, const u8 *init_ndi,
+		     const u8 *resp_ndi);
+int nan_cm_send_deauth(struct nan_data *nan, const u8 *addr, bool keep_nm_tksa);
+int nan_cm_rekey(struct nan_data *nan, const u8 *addr, const u8 *init_ndi,
+		 u8 ndp_id);
+int nan_cm_peer_info(struct nan_data *nan, const u8 *addr, char *buf,
+		     size_t buflen);
 void nan_set_ndpe_support(struct nan_data *nan, bool enable);
+void nan_set_cdw_info(struct nan_data *nan, u16 cdw_info);
+
+enum nan_m4_response {
+	NAN_M4_RESPONSE_ACCEPT,
+	NAN_M4_RESPONSE_REJECT,
+	NAN_M4_RESPONSE_BADMIC,
+};
+void nan_set_m4_response(struct nan_data *nan, enum nan_m4_response response);
+int nan_ndp_send_unprotected_term(struct nan_data *nan,
+				  const struct nan_ndp_id *ndp_id);
+
 bool nan_peer_pairing_supported(struct nan_data *nan, const u8 *addr);
 bool nan_peer_npk_nik_caching_supported(struct nan_data *nan, const u8 *addr);
-int nan_get_peer_ndc_freq(struct nan_data *nan,
-			  const struct nan_peer_schedule *peer_sched,
+int nan_get_peer_ndc_freq(const struct nan_peer_schedule *peer_sched,
 			  u8 map_idx);
+int nan_peer_map_covers(const struct nan_map *map, int freq,
+			const struct nan_time_bitmap *tbm);
+bool
+nan_peer_sched_conflicts_with_ndc(const struct nan_peer_schedule *peer_sched,
+				  int freq, const struct nan_time_bitmap *ndc);
+bool nan_tbm_covers(const struct nan_time_bitmap *a,
+		    const struct nan_time_bitmap *b);
+bool nan_tbm_equal(const struct nan_time_bitmap *a,
+		   const struct nan_time_bitmap *b);
+bool nan_chan_sched_covers(const struct nan_chan_schedule *chan,
+			   const struct nan_time_bitmap *tbm);
+void nan_write_ndc_attr(struct wpabuf *buf, const u8 *ndc_id, u8 map_id,
+			const struct nan_time_bitmap *ndc, bool selected);
 int nan_crypto_derive_nd_pmk(const char *pwd, const u8 *service_id,
 			     enum nan_cipher_suite_id csid,
 			     const u8 *peer_nmi, u8 *nd_pmk);
+int nan_crypto_derive_nd_pmk_from_kdk(const u8 *kdk, size_t kdk_len,
+				      enum nan_cipher_suite_id cipher,
+				      const u8 *initiator_nmi,
+				      const u8 *responder_nmi, u8 *nd_pmk);
 int nan_crypto_pmkid_list(struct dl_list *pmkid_list, const u8 *raddr,
 			  const u8 *srv_id, const int *cipher_suites_list,
 			  const u8 *pmk);
 void nan_crypto_clear_pmkid_list(struct dl_list *pmkid_list);
 void nan_add_dev_capa_attr(struct nan_data *nan, struct wpabuf *buf);
+void nan_add_dev_capa_ext_attr(struct nan_data *nan, struct wpabuf *buf);
 void nan_add_conn_capa_attr(struct wpabuf *buf, u16 capa_bitmap);
+int nan_add_csia(struct wpabuf *buf, u8 capab, size_t cs_list_len,
+		 const struct nan_cipher_suite *cs_list);
+int nan_add_nira(struct wpabuf *buf, const u8 *tag, const u8 *nonce);
 int nan_peer_del_all_ndps(struct nan_data *nan, const u8 *addr);
-int nan_get_chan_entry(struct nan_data *nan, const struct nan_sched_chan *chan,
+int nan_get_chan_entry(const struct nan_sched_chan *chan,
 		       struct nan_chan_entry *chan_entry);
 int nan_get_peer_elems(struct nan_data *nan, const u8 *addr, u8 **elems);
 int nan_set_bootstrap_configuration(struct nan_data *nan,
@@ -989,11 +1154,35 @@ int nan_pairing_set_pairing_setup(struct nan_data *nan_data, bool value);
 int nan_pairing_set_npk_caching(struct nan_data *nan_data, bool value);
 int nan_pairing_set_pairing_verification(struct nan_data *nan_data, bool value);
 int nan_pairing_set_cipher_suites(struct nan_data *nan_data, u32 value);
+int nan_pairing_set_extended_pkbst_method(struct nan_data *nan, u8 value);
 int nan_pairing_set_nik(struct nan_data *nan, const u8 *nik, size_t nik_len);
 int nan_pairing_set_nik_lifetime(struct nan_data *nan, u32 lifetime);
+int nan_pairing_set_self_pkr(struct nan_data *nan, const u8 *blob,
+			     size_t len);
+int nan_pairing_set_self_isk(struct nan_data *nan, const u8 *isk,
+			     size_t len);
+int nan_pairing_set_peer_pkr(struct nan_data *nan, const u8 *peer_addr,
+			     const u8 *blob, size_t len);
+int nan_pairing_generate_self_pkr(struct nan_data *nan);
+void nan_pairing_set_pkr_op_ctrl(struct nan_data *nan, u16 op_ctrl);
+struct wpabuf * nan_pairing_get_self_pkr(struct nan_data *nan);
+int nan_pairing_send_pkr_update(struct nan_data *nan, struct nan_peer *peer,
+				bool send_revoked);
+
+struct nan_pik_cache * nan_pik_cache_init(unsigned int max_entries);
+void nan_pik_cache_deinit(struct nan_pik_cache *cache);
+void nan_set_pik_cache(struct nan_data *nan, struct nan_pik_cache *cache);
+bool nan_pik_resolve_tag(struct nan_data *nan, const u8 *peer_addr,
+			 const u8 *nonce, const u8 *tag, u8 *pik);
+int nan_pairing_set_pik_caching(struct nan_data *nan, bool value);
 bool nan_pairing_is_peer_paired(struct nan_data *nan_data, const u8 *peer_addr);
 int nan_pairing_abort(struct nan_data *nan_data, const u8 *peer_addr);
 void nan_pairing_unpair_peer(struct nan_data *nan_data, const u8 *peer_addr);
+int nan_peer_set_nira(struct nan_data *nan, const u8 *addr, const u8 *nonce,
+		      const u8 *tag);
+int nan_pairing_idp_pasn_init(struct nan_data *nan, struct pasn_data *pasn,
+			      const u8 *addr, bool initiator, int cipher,
+			      const u8 *pmkid);
 #else /* CONFIG_PASN */
 static inline int nan_pairing_add_attrs(struct nan_data *nan_data,
 					struct wpabuf *buf)
@@ -1048,15 +1237,25 @@ void nan_pairing_unpair_peer(struct nan_data *nan_data, const u8 *peer_addr)
 int nan_add_nik(struct nan_data *nan, const u8 *nik, enum nan_nik_type type,
 		bool possessed_nik);
 void nan_flush_niks(struct nan_data *nan);
+void nan_set_gntag_discovery_active(struct nan_data *nan, bool active);
 int nan_add_assoc_self_nik(struct nan_data *nan, enum nan_nik_type type,
 			   const u8 *nik, const u8 *self_nik);
 int nan_irsa_get_nonce_tag_tlv(struct nan_data *nan, u8 *irsa_nonce,
-			       u8 **irsa_tag_tlv, u16 *irsa_tag_tlv_len);
+			       u8 **irsa_tag_tlv, u16 *irsa_tag_tlv_len,
+			       bool is_publisher);
 void nan_rsia_get_rsids(struct nan_data *nan, const u8 *service_id,
 			const u8 *irsa_tag_tlv,
 			u16 irsa_tag_tlv_len, u8 *rsid_num,
 			u8 **rsid_list, u8 *rsid_list_len, bool is_unicast,
 			bool *has_zero_rsid);
 struct dl_list * nan_get_nik_list(struct nan_data *nan, enum nan_nik_type type);
+int nan_update_pkr(struct nan_data *nan, const u8 *peer_nmi, bool generate_new,
+		   int op_ctrl, bool send_new, bool send_revoked);
+
+
+static inline bool nan_valid_awake_dw_int(int val)
+{
+	return val == 1 || val == 2 || val == 4 || val == 8 || val == 16;
+}
 
 #endif /* NAN_H */

@@ -760,7 +760,7 @@ static int hostapd_ctrl_iface_set_dscp_policy(struct hostapd_data *hapd,
 	struct hostapd_dscp_policy policy;
 	struct sta_info *sta;
 	const char *params;
-	char *reset_str;
+	const char *reset_str;
 
 	if (!hapd->conf->enable_dscp_policy_capa)
 		return -1;
@@ -1335,7 +1335,8 @@ static int hostapd_ctrl_iface_set(struct hostapd_data *hapd, char *cmd)
 		return -1;
 	*value++ = '\0';
 
-	wpa_printf(MSG_DEBUG, "CTRL_IFACE SET '%s'='%s'", cmd, value);
+	wpa_printf(MSG_DEBUG, "CTRL_IFACE SET '%s'='%s'", cmd,
+		   wpa_debug_show_keys ? value : "[REMOVED]");
 	if (0) {
 #ifdef CONFIG_WPS_TESTING
 	} else if (os_strcasecmp(cmd, "wps_version_number") == 0) {
@@ -1377,6 +1378,8 @@ static int hostapd_ctrl_iface_set(struct hostapd_data *hapd, char *cmd)
 		wpa_printf(MSG_DEBUG,
 			   "TESTING: association_response_status_code=%d",
 			   hapd->conf->association_response_status_code);
+	} else if (os_strcasecmp(cmd, "sa_query_timeout_deauth_class2") == 0) {
+		hapd->conf->sa_query_timeout_deauth_class2 = atoi(value);
 	} else if (os_strcasecmp(cmd, "force_backlog_bytes") == 0) {
 		hapd->force_backlog_bytes = atoi(value);
 #ifdef CONFIG_DPP
@@ -2040,7 +2043,7 @@ static void hostapd_data_test_rx(void *ctx, const u8 *src_addr, const u8 *buf,
 	struct ip ip;
 	const u8 *pos;
 	unsigned int i;
-	char extra[30];
+	char extra_len[30], extra_id[30];
 
 	if (len < sizeof(*eth) + sizeof(ip) || len > HWSIM_PACKETLEN) {
 		wpa_printf(MSG_DEBUG,
@@ -2069,11 +2072,18 @@ static void hostapd_data_test_rx(void *ctx, const u8 *src_addr, const u8 *buf,
 		pos++;
 	}
 
-	extra[0] = '\0';
+	extra_len[0] = '\0';
+	extra_id[0] = '\0';
 	if (ntohs(ip.ip_len) != HWSIM_IP_LEN)
-		os_snprintf(extra, sizeof(extra), " len=%d", ntohs(ip.ip_len));
-	wpa_msg(hapd->msg_ctx, MSG_INFO, "DATA-TEST-RX " MACSTR " " MACSTR "%s",
-		MAC2STR(eth->ether_dhost), MAC2STR(eth->ether_shost), extra);
+		os_snprintf(extra_len, sizeof(extra_len), " len=%d",
+			    ntohs(ip.ip_len));
+	if (ntohs(ip.ip_id))
+		os_snprintf(extra_id, sizeof(extra_id), " id=%d",
+			    ntohs(ip.ip_len));
+	wpa_msg(hapd->msg_ctx, MSG_INFO,
+		"DATA-TEST-RX " MACSTR " " MACSTR "%s%s",
+		MAC2STR(eth->ether_dhost), MAC2STR(eth->ether_shost),
+			extra_len, extra_id);
 }
 
 
@@ -2131,13 +2141,13 @@ static int hostapd_ctrl_iface_data_test_tx(struct hostapd_data *hapd, char *cmd)
 	struct ether_header *eth;
 	struct ip *ip;
 	u8 *dpos;
-	unsigned int i;
+	unsigned int i, ip_id = 0;
 	size_t send_len = HWSIM_IP_LEN;
 
 	if (hapd->l2_test == NULL)
 		return -1;
 
-	/* format: <dst> <src> <tos> [len=<length>] */
+	/* format: <dst> <src> <tos> [len=<length>] [id=<ipid>] */
 
 	pos = cmd;
 	used = hwaddr_aton2(pos, dst);
@@ -2164,6 +2174,14 @@ static int hostapd_ctrl_iface_data_test_tx(struct hostapd_data *hapd, char *cmd)
 		send_len = i;
 	}
 
+	pos = os_strstr(pos2, " id=");
+	if (pos) {
+		i = atoi(pos + 4);
+		if (i > 0xffff)
+			return -1;
+		ip_id = i;
+	}
+
 	eth = (struct ether_header *) &buf[2];
 	os_memcpy(eth->ether_dhost, dst, ETH_ALEN);
 	os_memcpy(eth->ether_shost, src, ETH_ALEN);
@@ -2172,6 +2190,7 @@ static int hostapd_ctrl_iface_data_test_tx(struct hostapd_data *hapd, char *cmd)
 	os_memset(ip, 0, sizeof(*ip));
 	ip->ip_hl = 5;
 	ip->ip_v = 4;
+	ip->ip_id = htons(ip_id);
 	ip->ip_ttl = 64;
 	ip->ip_tos = tos;
 	ip->ip_len = htons(send_len);
@@ -2600,12 +2619,13 @@ static int hostapd_ctrl_register_frame(struct hostapd_data *hapd,
 	pos++;
 	end = os_strchr(pos, ' ');
 	if (end) {
-		match_len = end - pos;
+		match_len = (end - pos) / 2;
 		multicast = os_strstr(end, "multicast") != NULL;
 	} else {
 		match_len = os_strlen(pos) / 2;
 	}
-	if (hexstr2bin(pos, match, match_len))
+	if (match_len > sizeof(match) ||
+	    hexstr2bin(pos, match, match_len))
 		return -1;
 
 	return hostapd_drv_register_frame(hapd, type, match, match_len,
@@ -2835,47 +2855,96 @@ static int hostapd_ctrl_iface_color_change(struct hostapd_iface *iface,
 
 static u8 hostapd_maxnss(struct hostapd_data *hapd, struct sta_info *sta)
 {
-	u8 *mcs_set = NULL;
+	u8 rx_nss, max_nss = 1;
 	u16 mcs_map;
-	u8 ht_rx_nss = 0;
-	u8 vht_rx_nss = 1;
 	u8 mcs;
-	bool ht_supported = false;
-	bool vht_supported = false;
+	const u8 *mcs_set;
 	int i;
 
 	if (sta->ht_capabilities && (sta->flags & WLAN_STA_HT)) {
 		mcs_set = sta->ht_capabilities->supported_mcs_set;
-		ht_supported = true;
+		rx_nss = (!!mcs_set[0]) + (!!mcs_set[1]) +
+			(!!mcs_set[2]) + (!!mcs_set[3]);
+		if (rx_nss > max_nss)
+			max_nss = rx_nss;
 	}
 
 	if (sta->vht_capabilities && (sta->flags & WLAN_STA_VHT)) {
 		mcs_map = le_to_host16(
 			sta->vht_capabilities->vht_supported_mcs_set.rx_map);
-		vht_supported = true;
-	}
-
-	if (ht_supported && mcs_set) {
-		if (mcs_set[0])
-			ht_rx_nss++;
-		if (mcs_set[1])
-			ht_rx_nss++;
-		if (mcs_set[2])
-			ht_rx_nss++;
-		if (mcs_set[3])
-			ht_rx_nss++;
-	}
-	if (vht_supported) {
 		for (i = 7; i >= 0; i--) {
 			mcs = (mcs_map >> (2 * i)) & 0x03;
 			if (mcs != 0x03) {
-				vht_rx_nss = i + 1;
+				rx_nss = i + 1;
+				if (rx_nss > max_nss)
+					max_nss = rx_nss;
 				break;
 			}
 		}
 	}
 
-	return ht_rx_nss > vht_rx_nss ? ht_rx_nss : vht_rx_nss;
+#ifdef CONFIG_IEEE80211AX
+	if (sta->he_capab && (sta->flags & WLAN_STA_HE)) {
+		const u16 *he_mcs_set;
+		u8 mcs_count;
+		int j;
+
+		switch (hapd->iface->conf->he_oper_chwidth) {
+		case CONF_OPER_CHWIDTH_80P80MHZ:
+			mcs_count = 3;
+			break;
+		case CONF_OPER_CHWIDTH_160MHZ:
+			mcs_count = 2;
+			break;
+		default:
+			mcs_count = 1;
+			break;
+		}
+
+		he_mcs_set = (const u16 *) sta->he_capab->optional;
+		for (i = 0; i < mcs_count; i++) {
+			mcs_map = WPA_GET_LE16((const u8 *) &he_mcs_set[i * 2]);
+			for (j = 7; j >= 0; j--) {
+				mcs = (mcs_map >> (2 * j)) & 0x03;
+				if (mcs != 0x03) {
+					rx_nss = j + 1;
+					if (rx_nss > max_nss)
+						max_nss = rx_nss;
+					break;
+				}
+			}
+		}
+	}
+#endif /* CONFIG_IEEE80211AX */
+
+#ifdef CONFIG_IEEE80211BE
+	if (sta->eht_capab && (sta->flags & WLAN_STA_EHT)) {
+		u8 mcs_count = 1;
+		u8 nss;
+
+		switch (hapd->iface->conf->eht_oper_chwidth) {
+		case CONF_OPER_CHWIDTH_320MHZ:
+			mcs_count++;
+			/* fallthrough */
+		case CONF_OPER_CHWIDTH_80P80MHZ:
+		case CONF_OPER_CHWIDTH_160MHZ:
+			mcs_count++;
+			break;
+		default:
+			break;
+		}
+
+		mcs_set = sta->eht_capab->optional;
+		for (i = 0; i < mcs_count * EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
+		     i++) {
+			nss = mcs_set[i] & 0x0F;
+			if (nss > max_nss)
+				max_nss = nss;
+		}
+	}
+#endif /* CONFIG_IEEE80211BE */
+
+	return max_nss;
 }
 
 
@@ -3750,7 +3819,8 @@ static int hostapd_ctrl_iface_link_remove(struct hostapd_data *hapd, char *cmd)
 static int hostapd_ctrl_iface_link_enable(struct hostapd_data *hapd, char *cmd)
 {
 	struct hapd_interfaces *interfaces = hapd->iface->interfaces;
-	const char *conf_file, *phy, *ifname;
+	const char *conf_file, *ifname;
+	char *phy;
 	struct hostapd_iface *iface = NULL;
 	size_t len = os_strlen(cmd) + 1;
 	struct hostapd_config *conf;
@@ -4519,6 +4589,13 @@ static int hostapd_ctrl_iface_receive_process(struct hostapd_data *hapd,
 		/* note: preserve the space for hostapd_parse_freq_params() */
 		if (hostapd_ctrl_iface_set_bw(hapd->iface, buf + 6))
 			reply_len = -1;
+	} else if (os_strncmp(buf, "NOTIF_DISASSOC ", 15) == 0) {
+		u8 addr[ETH_ALEN];
+
+		if (hwaddr_aton(buf + 15, addr) == 0)
+			hostapd_notif_disassoc(hapd, addr);
+		else
+			reply_len = -1;
 #endif /* CONFIG_TESTING_OPTIONS */
 	} else if (os_strncmp(buf, "CHAN_SWITCH ", 12) == 0) {
 		if (hostapd_ctrl_iface_chan_switch(hapd->iface, buf + 12))
@@ -4962,7 +5039,10 @@ static void hostapd_ctrl_iface_receive(int sock, void *eloop_ctx,
 
 	if (os_strcmp(pos, "PING") == 0)
 		level = MSG_EXCESSIVE;
-	wpa_hexdump_ascii(level, "RX ctrl_iface", pos, res);
+	if (wpa_debug_show_keys)
+		wpa_hexdump_ascii(level, "RX ctrl_iface", pos, res);
+	else
+		wpa_printf(level, "RX ctrl_iface %u bytes", res);
 
 	reply_len = hostapd_ctrl_iface_receive_process(hapd, pos,
 						       reply, reply_size,
@@ -6000,6 +6080,29 @@ static int hostapd_global_ctrl_iface_ifname(struct hapd_interfaces *interfaces,
 }
 
 
+static int hostapd_global_ctrl_iface_get(struct hapd_interfaces *interfaces,
+					 char *cmd, char *buf, size_t buflen)
+{
+	int res;
+
+	wpa_printf(MSG_DEBUG, "CTRL_IFACE GET '%s'", cmd);
+
+	if (os_strcmp(cmd, "version") == 0) {
+		res = os_snprintf(buf, buflen, "%s", VERSION_STR);
+		if (os_snprintf_error(buflen, res))
+			return -1;
+		return res;
+	} else if (os_strcmp(cmd, "tls_library") == 0) {
+		res = tls_get_library_version(buf, buflen);
+		if (os_snprintf_error(buflen, res))
+			return -1;
+		return res;
+	}
+
+	return -1;
+}
+
+
 static void hostapd_global_ctrl_iface_receive(int sock, void *eloop_ctx,
 					      void *sock_ctx)
 {
@@ -6137,6 +6240,10 @@ static void hostapd_global_ctrl_iface_receive(int sock, void *eloop_ctx,
 			interfaces, buf + 10, reply, reply_size);
 	} else if (os_strcmp(buf, "TERMINATE") == 0) {
 		eloop_terminate();
+	} else if (os_strncmp(buf, "GET ", 4) == 0) {
+		reply_len = hostapd_global_ctrl_iface_get(interfaces,
+							  buf + 4, reply,
+							  reply_size);
 	} else {
 		wpa_printf(MSG_DEBUG, "Unrecognized global ctrl_iface command "
 			   "ignored");

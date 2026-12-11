@@ -198,6 +198,10 @@ int wpa_gen_wpa_ie_rsn(u8 *rsn_ie, size_t rsn_ie_len,
 #endif /* CONFIG_SHA384 */
 	} else if (key_mgmt == WPA_KEY_MGMT_FT_PSK) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_FT_PSK);
+#ifdef CONFIG_PQC
+	} else if ((unsigned int) key_mgmt == WPA_KEY_MGMT_FT_PQC_8021X) {
+		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_FT_802_1X_PQC);
+#endif /* CONFIG_PQC */
 #endif /* CONFIG_IEEE80211R */
 	} else if (key_mgmt == WPA_KEY_MGMT_IEEE8021X_SHA256) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_802_1X_SHA256);
@@ -244,6 +248,10 @@ int wpa_gen_wpa_ie_rsn(u8 *rsn_ie, size_t rsn_ie_len,
 #ifdef CONFIG_ENC_ASSOC
 	} else if (key_mgmt == WPA_KEY_MGMT_EPPKE) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_EPPKE);
+#ifdef CONFIG_PQC
+	} else if (key_mgmt == WPA_KEY_MGMT_PQC_8021X) {
+		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_802_1X_PQC);
+#endif /* CONFIG_PQC */
 #endif /* CONFIG_ENC_ASSOC */
 	} else {
 		wpa_printf(MSG_WARNING, "Invalid key management type (%d).",
@@ -463,6 +471,37 @@ bool security_profile_akm_matches(int profile_num, int key_mgmt)
 
 
 /*
+ * matches_security_profile_akm - Does any enabled security profile imply an
+ * AKM present in @sp_key_mgmt?
+ * @enabled_profiles: -1 terminated array of enabled security profile numbers
+ *     or %NULL
+ * @sp_key_mgmt: WPA_KEY_MGMT_* bitmask implied by the AP's Security Profile
+ *     element
+ * Returns: Whether an enabled profile's AKM intersects @sp_key_mgmt
+ *
+ * security_profile_get_key_mgmt() may report an AKM (e.g., a PQC 802.1X AKM)
+ * that is implied by an enabled profile but is not part of the locally
+ * configured ssid->key_mgmt. This helper lets the RSNE AKM augmentation accept
+ * such profile-implied AKMs as well.
+ */
+bool matches_security_profile_akm(const int *enabled_profiles, int sp_key_mgmt)
+{
+	int i;
+
+	if (!enabled_profiles || !sp_key_mgmt)
+		return false;
+
+	for (i = 0; enabled_profiles[i] != -1; i++) {
+		if (security_profile_akm_matches(enabled_profiles[i],
+						 sp_key_mgmt))
+			return true;
+	}
+
+	return false;
+}
+
+
+/*
  * security_profile_has_eppke - Does the AP's Security Profile element bitmap
  * advertise an EPPKE profile (0, 1, or 2) usable with @ssid_key_mgmt?
  * @sp: AP's Security Profile element
@@ -517,8 +556,13 @@ bool security_profile_has_eppke(const u8 *sp, int ssid_key_mgmt)
  *                 corresponding non-_AUTH profiles (11-15) that share the
  *                 same AKM.  Must be false for non-802.1X AKMs.
  * @eppke: Whether EPPKE is used
+ * @enabled_profiles: -1 terminated array of enabled security profile numbers
+ *     or NULL.
  * @bitmap: AP's Security Profile Bitmap (from the Security Profile element)
  * @bitmap_len: Length of @bitmap in bytes
+ * @drv_bitmap: Driver-supported security profile bitmap, or %NULL if profile
+ *     selection is not constrained by the driver
+ * @drv_bitmap_len: Length of @drv_bitmap in octets
  * Returns: Selected profile number (0-119) on success, -1 if no match found.
  *
  * This is the authoritative function for profile selection. It resolves all
@@ -543,7 +587,9 @@ bool security_profile_has_eppke(const u8 *sp, int ssid_key_mgmt)
 const struct security_profile_entry *
 security_profile_select(int akmp, int pairwise_cipher,
 			bool eap_over_auth, bool eppke,
-			const u8 *bitmap, size_t bitmap_len)
+			const int *enabled_profiles,
+			const u8 *bitmap, size_t bitmap_len,
+			const u8 *drv_bitmap, size_t drv_bitmap_len)
 {
 	unsigned int profile;
 	const struct security_profile_entry *sp;
@@ -564,8 +610,17 @@ security_profile_select(int akmp, int pairwise_cipher,
 		if (!(byte & BIT(profile % 8)))
 			continue;
 
+		if (!sec_prof_bitmap_has_profile(drv_bitmap, drv_bitmap_len,
+						 profile))
+			continue;
+
 		sp = sec_prof_get(profile);
 		if (!sp)
+			continue;
+
+		/* PQC security profiles need to be explicitly enabled */
+		if (sec_prof_pqc(profile) &&
+		    !sec_prof_list_includes(enabled_profiles, profile))
 			continue;
 
 		/* Check AKM match using the per-profile mapping */
@@ -869,20 +924,36 @@ int security_profile_build(u16 rsn_capab, const u8 *rsnxe, size_t rsnxe_len,
 }
 
 
+/**
+ * security_profile_build_empty - Build Security Profile element indicating no
+ *                                security profile
+ * @buf: Output buffer
+ * @buf_len: Size of output buffer
+ * Returns: Number of bytes written, or -1 on error.
+ *
+ * Used by a non-AP STA with security profiles activated when the AP does not
+ * advertise a Security Profile element. In such an element, the Reduced RSN
+ * Capabilities field is reserved, the Security Profile Indication field
+ * indicates no Security Profile Bitmap and no vendor specific security
+ * profiles, and the Field Length subfield of the Extended RSN Capabilities
+ * field is set to 0 with the remaining bits reserved (IEEE P802.11bn/D2.1,
+ * 12.2.6).
+ */
 int security_profile_build_empty(u8 *buf, size_t buf_len)
 {
 	u8 *pos = buf;
 
 	/* EID(1) + Len(1) + EID_EXT(1) + ReducedRSNCaps(1) +
-	 * SecProfInd(1) */
-	if (buf_len < 5)
+	 * SecProfInd(1) + ExtRSNCaps(1) */
+	if (buf_len < 6)
 		return -1;
 
 	*pos++ = WLAN_EID_EXTENSION;
-	*pos++ = 3;
+	*pos++ = 4;
 	*pos++ = WLAN_EID_EXT_SECURITY_PROFILE;
-	*pos++ = 0; /* Reduced RSN Capabilities */
+	*pos++ = 0; /* Reduced RSN Capabilities: reserved */
 	*pos++ = 0; /* Security Profile Indication: no security profiles */
+	*pos++ = 0; /* Extended RSN Capabilities: Field Length 0, reserved */
 
 	return pos - buf;
 }

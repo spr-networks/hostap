@@ -351,6 +351,10 @@ struct wpa_global {
 #ifdef CONFIG_PROCESS_COORDINATION
 	struct proc_coord *pc;
 #endif /* CONFIG_PROCESS_COORDINATION */
+
+#ifdef CONFIG_NAN_IDP
+	struct wpas_idp_info *idp;
+#endif /* CONFIG_NAN_IDP */
 };
 
 
@@ -725,6 +729,7 @@ struct last_scan_ssid {
  * @rsne_len: Length of RSNE
  * @rsnxe: RSNXE
  * @rsnxe_len: Length of RSNXE
+ * @eap_success: Whether EAP authentication was successful
  */
 struct auth_802_1x_data {
 	u16 auth_trans;
@@ -742,6 +747,16 @@ struct auth_802_1x_data {
 	size_t rsne_len;
 	u8 rsnxe[257];
 	size_t rsnxe_len;
+
+	bool eap_success;
+
+#ifdef CONFIG_PQC
+	const struct ieee80211_pqc_profile *pqc_profile;
+	struct crypto_ml_kem *ml_kem;
+	struct wpabuf *ml_kem_ss;
+	struct crypto_hash *transcript;
+	u16 last_stored_auth_transaction;
+#endif /* CONFIG_PQC */
 };
 #endif /* CONFIG_IEEE8021X_AUTH */
 
@@ -1027,6 +1042,11 @@ struct wpa_supplicant {
 	unsigned int drv_rrm_flags;
 	unsigned int drv_max_acl_mac_addrs;
 	size_t drv_max_probe_req_ie_len;
+	size_t drv_max_mmpdu_len_rx;
+
+	/* Security Profile bitmap reported by the driver.
+	 * Valid only when WPA_DRIVER_FLAGS2_SECURITY_PROFILE is set.*/
+	u8 drv_supported_sec_profiles[SEC_PROF_MAX / 8 + 1];
 
 	/*
 	 * A bitmap of supported protocols for probe response offload. See
@@ -1161,6 +1181,8 @@ struct wpa_supplicant {
 		u16 ext_rsn_capab;
 		u8 ext_rsnxe[257];
 		size_t ext_rsnxe_len;
+		const struct security_profile_entry *ext_auth_sec_profile;
+		bool auth_comeback_pending;
 	} sme;
 #endif /* CONFIG_SME */
 
@@ -1729,6 +1751,8 @@ struct wpa_supplicant {
 
 	bool is_6ghz_enabled;
 	bool crossed_6ghz_dom;
+	bool last_scan_covered_6ghz;
+	bool last_scan_was_restricted;
 	bool last_scan_all_chan;
 	bool last_scan_non_coloc_6ghz;
 	bool support_6ghz;
@@ -1779,9 +1803,13 @@ struct wpa_supplicant {
 #define MAX_NAN_RADIOS 2
 	struct nan_capa nan_capa;
 	struct nan_data *nan;
+	/* NAN pairwise identities; survive NAN restarts */
+	struct nan_pik_cache *nan_pik_cache;
 	struct nan_cluster_config nan_cluster_config;
 	u8 schedule_sequence_id;
 	struct nan_schedule_config nan_sched[MAX_NAN_RADIOS];
+	/* Map 1 holds the default schedule on a concurrent frequency */
+	bool nan_sched_default;
 	u16 nan_supported_csids;
 	struct nan_schedule_update {
 		struct nan_schedule_config sched;
@@ -1793,6 +1821,20 @@ struct wpa_supplicant {
 	struct nan_channels nan_override_potential_avail;
 	unsigned int nan_ndi_ndp_refcount; /* Active NDP count on this NDI */
 	struct nan_gtk ndi_gtk;
+	/*
+	 * Single NDC shared by all peers. The fields are set when the NDC is
+	 * selected or adopted, and @valid is set once an NDP using it connects.
+	 */
+	struct {
+		bool valid;
+		u8 id[ETH_ALEN];
+		u8 map_id;
+		int freq;
+		struct nan_time_bitmap tbm;
+		/* Peer of a locally selected NDC that didn't connect yet */
+		u8 pending_peer_nmi[ETH_ALEN];
+	} nan_ndc;
+	bool nan_ndc_in_req;
 #ifdef CONFIG_TESTING_OPTIONS
 	bool nan_force_conditional_sched;
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -1956,7 +1998,7 @@ int wpas_populate_wfa_capa(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 			   size_t max_wpa_ie_len);
 int wpas_update_random_addr(struct wpa_supplicant *wpa_s,
 			    enum wpas_mac_addr_style style,
-			    struct wpa_ssid *ssid);
+			    struct wpa_ssid *ssid, bool update_lifetime);
 int wpas_update_random_addr_disassoc(struct wpa_supplicant *wpa_s);
 
 int wpas_get_op_chan_phy(int freq, const u8 *ies, size_t ies_len,
@@ -2227,7 +2269,8 @@ int wpas_pasn_auth_start(struct wpa_supplicant *wpa_s, const u8 *own_addr,
 			 unsigned int auth_alg, int group_cipher,
 			 int group_mgmt_cipher, u16 rsn_capab,
 			 const u8 *rsnxe_data, bool is_ml_peer,
-			 bool ltf_keyseed_required);
+			 bool ltf_keyseed_required,
+			 const struct security_profile_entry *sec_profile);
 void wpas_pasn_auth_stop(struct wpa_supplicant *wpa_s);
 void wpas_pasn_free_params(struct wpa_supplicant *wpa_s);
 int wpas_pasn_auth_tx_status(struct wpa_supplicant *wpa_s,
@@ -2281,10 +2324,15 @@ bool wpas_security_profile_active(struct wpa_supplicant *wpa_s);
  * (wpa_supplicant_ssid_bss_match() in events.c).
  */
 const struct security_profile_entry *
-security_profile_select_best(const u8 *sp, const int *numbers);
-int security_profile_get_key_mgmt(const u8 *sp, int ssid_key_mgmt);
+security_profile_select_best(const u8 *sp, const int *numbers,
+			     const u8 *drv_bitmap, size_t drv_bitmap_len);
+const u8 * wpas_get_drv_sec_prof_bitmap(struct wpa_supplicant *wpa_s,
+					size_t *len);
+int security_profile_get_key_mgmt(const u8 *sp, int ssid_key_mgmt,
+				  const int *enabled_profiles);
 const u8 * security_profile_get_rsnx(const u8 *sp, size_t *rsnx_len);
 int security_profile_get_rsn_caps(const u8 *sp);
 bool sec_prof_list_has_eap_over_auth(const int *numbers);
+bool security_profile_is_enabled(const u8 *sp, int profile);
 
 #endif /* WPA_SUPPLICANT_I_H */

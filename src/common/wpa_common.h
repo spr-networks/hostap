@@ -10,6 +10,8 @@
 #define WPA_COMMON_H
 
 #include "common/defs.h"
+#include "ieee802_11_defs.h"
+#include "crypto/crypto.h"
 
 /* IEEE 802.11i */
 #define PMKID_LEN 16
@@ -106,6 +108,9 @@ WPA_CIPHER_BIP_CMAC_256)
 #define RSN_AUTH_KEY_MGMT_EPPKE RSN_SELECTOR(0x00, 0x0f, 0xac, 29)
 #define RSN_AUTH_KEY_MGMT_PQC RSN_SELECTOR(0x00, 0x0f, 0xac, 31)
 #define RSN_AUTH_KEY_MGMT_FT_PQC RSN_SELECTOR(0x00, 0x0f, 0xac, 32)
+
+#define RSN_AUTH_KEY_MGMT_802_1X_PQC RSN_SELECTOR(0x00, 0x0f, 0xac, 31)
+#define RSN_AUTH_KEY_MGMT_FT_802_1X_PQC RSN_SELECTOR(0x00, 0x0f, 0xac, 32)
 
 #define RSN_AUTH_KEY_MGMT_CCKM RSN_SELECTOR(0x00, 0x40, 0x96, 0x00)
 #define RSN_AUTH_KEY_MGMT_DPP RSN_SELECTOR(0x50, 0x6f, 0x9a, 0x02)
@@ -558,7 +563,7 @@ int wpa_parse_wpa_ie_wpa(const u8 *wpa_ie, size_t wpa_ie_len,
 int wpa_default_rsn_cipher(int freq);
 
 void rsn_pmkid(const u8 *pmk, size_t pmk_len, const u8 *aa, const u8 *spa,
-	       u8 *pmkid, int akmp);
+	       u8 *pmkid, int akmp, enum rsn_hash_alg hash);
 #ifdef CONFIG_SUITEB
 int rsn_pmkid_suite_b(const u8 *kck, size_t kck_len, const u8 *aa,
 		       const u8 *spa, u8 *pmkid);
@@ -589,7 +594,8 @@ int wpa_compare_rsn_ie(int ft_initial_assoc,
 		       const u8 *ie1, size_t ie1len,
 		       const u8 *ie2, size_t ie2len);
 int wpa_compare_rsne_params(const u8 *rsne1, size_t rsne1_len,
-			    const u8 *rsne2, size_t rsne2_len);
+			    const u8 *rsne2, size_t rsne2_len,
+			    bool pqc_sec_prof);
 int wpa_insert_pmkid(u8 *ies, size_t *ies_len, const u8 *pmkid, bool replace);
 
 struct wpa_ft_ies {
@@ -612,6 +618,14 @@ struct wpa_ft_ies {
 	size_t rsn_len;
 	u16 rsn_capab;
 	const u8 *rsn_pmkid;
+	const u8 *rsn_selection;
+	size_t rsn_selection_len;
+	const u8 *rsnoe;
+	size_t rsnoe_len;
+	const u8 *rsno2e;
+	size_t rsno2e_len;
+	const u8 *rsnxoe;
+	size_t rsnxoe_len;
 	const u8 *tie;
 	size_t tie_len;
 	const u8 *igtk;
@@ -813,7 +827,15 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 
 size_t pasn_mic_len(enum rsn_hash_alg alg);
 
-int wpa_auth_8021x_mic(int akmp, const u8 *kck, size_t kck_len, const u8 *addr1,
+size_t wpa_hash_len(enum rsn_hash_alg hash);
+int pqc_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa, const u8 *aa,
+		   enum rsn_hash_alg hash, int cipher,
+		   const u8 *dhss, size_t dhss_len, const u8 *ml_kem_ss,
+		   const u8 *transcript, size_t transcript_len,
+		   struct wpa_ptk *ptk, size_t kdk_len);
+
+int wpa_auth_8021x_mic(int akmp, enum rsn_hash_alg hash_alg,
+		       const u8 *kck, size_t kck_len, const u8 *addr1,
 		       const u8 *addr2, const u8 *data, size_t data_len,
 		       const u8 *frame, size_t frame_len, u8 *mic);
 
@@ -877,6 +899,56 @@ struct security_profile_entry {
 
 
 int sec_prof_implied_key_mgmt(const int *profiles);
+bool sec_prof_list_includes(const int *profiles, int num);
+
+#ifndef CONFIG_NO_WPA
+
 const struct security_profile_entry * sec_prof_get(int p);
+int sec_prof_akm(const struct security_profile_entry *sp);
+
+#else /* CONFIG_NO_WPA */
+
+static inline const struct security_profile_entry * sec_prof_get(int p)
+{
+	return NULL;
+}
+
+#endif /* CONFIG_NO_WPA */
+
+/* IEEE P802.11bt/D1.0, Table 12-aa1 (PQC profiles) */
+enum pqc_profile {
+	PQC_PROFILE_NONE = -1,
+	PQC_PROFILE_ML_KEM_1024 = 0,
+	PQC_PROFILE_ECP_19_ML_KEM_512 = 1,
+	PQC_PROFILE_ECP_20_ML_KEM_768 = 2,
+	PQC_PROFILE_ECP_21_ML_KEM_1024 = 3,
+};
+
+/**
+ * struct ieee80211_pqc_profile - PQC profile
+ * @number: PQC profile number
+ * @group: ECP group number
+ * @hash: Hash algorithm
+ * @kem: KEM variant
+ *
+ * Represents a PQC profile as described in IEEE P802.11bt/D1.0, 12.12.10.
+ */
+struct ieee80211_pqc_profile {
+	enum pqc_profile number;
+	u16 group;
+	enum rsn_hash_alg hash;
+	enum crypto_ml_kem_variant kem;
+};
+
+int hkdf_extract(size_t hash_len, const u8 *salt, size_t salt_len,
+		 size_t num_elem, const u8 *addr[], const size_t len[],
+		 u8 *prk);
+int hkdf_expand_bin(size_t hash_len, const u8 *prk, size_t prk_len,
+		    const u8 *info, size_t info_len, u8 *okm, size_t okm_len);
+int hkdf_expand(size_t hash_len, const u8 *prk, size_t prk_len,
+		const char *info, u8 *okm, size_t okm_len);
+
+const struct ieee80211_pqc_profile *
+pqc_profile_get(int security_profile_num);
 
 #endif /* WPA_COMMON_H */

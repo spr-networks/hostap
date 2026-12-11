@@ -706,9 +706,8 @@ static struct nai_realm_eap * nai_realm_find_eap(struct wpa_supplicant *wpa_s,
 	      cred->private_key[0] == '\0') &&
 	     (!cred->key_id || cred->key_id[0] == '\0'))) {
 		wpa_msg(wpa_s, MSG_DEBUG,
-			"nai-realm-find-eap: incomplete cred info: username: %s  password: %s private_key: %s key_id: %s",
+			"nai-realm-find-eap: incomplete cred info: username: %s  private_key: %s key_id: %s",
 			cred->username ? cred->username : "NULL",
-			cred->password ? cred->password : "NULL",
 			cred->private_key ? cred->private_key : "NULL",
 			cred->key_id ? cred->key_id : "NULL");
 		return NULL;
@@ -2799,6 +2798,42 @@ int anqp_send_req(struct wpa_supplicant *wpa_s, const u8 *dst, int freq,
 	wpa_msg(wpa_s, MSG_DEBUG,
 		"ANQP: Query Request to " MACSTR " for %u id(s)",
 		MAC2STR(dst), (unsigned int) num_ids);
+
+	if (bss && !wpa_bss_ext_capab(bss, WLAN_EXT_CAPAB_INTERWORKING)) {
+		wpa_printf(MSG_INFO, "ANQP: AP " MACSTR
+			   " does not support Interworking, do not send ANQP query request",
+			   MAC2STR(dst));
+		return -1;
+	}
+
+	/* Filter out ANQP-elements that the AP does not indicate support for */
+	if (bss && num_ids > 0) {
+		size_t src, idx = 0;
+
+		for (src = 0; src < num_ids; src++) {
+			if (info_ids[src] == ANQP_AP_CIVIC_LOCATION &&
+			    !wpa_bss_ext_capab(bss,
+					       WLAN_EXT_CAPAB_CIVIC_LOCATION))
+				continue;
+
+			if (info_ids[src] == ANQP_AP_GEOSPATIAL_LOCATION &&
+			    !wpa_bss_ext_capab(
+				    bss, WLAN_EXT_CAPAB_GEOSPATIAL_LOCATION))
+				continue;
+
+			info_ids[idx++] = info_ids[src];
+		}
+
+		if (idx == 0 && !subtypes && !mbo_subtypes) {
+			wpa_printf(MSG_INFO,
+				   "ANQP: Cannot send query request without valid anqp_info_id for "
+				   MACSTR " with none subtypes",
+				   MAC2STR(dst));
+			return -1;
+		}
+
+		num_ids = idx;
+	}
 
 #ifdef CONFIG_HS20
 	if (subtypes != 0) {

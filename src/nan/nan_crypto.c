@@ -13,6 +13,7 @@
 #include "crypto/sha384.h"
 #include "crypto/crypto.h"
 #include "crypto/aes_wrap.h"
+#include "common/sae.h"
 #include "nan_i.h"
 
 #define NAN_KCK_MAX_LEN 24
@@ -730,8 +731,9 @@ void nan_crypto_clear_pmkid_list(struct dl_list *pmkid_list)
  * @pmk: PMK for which the PMKIDs are generated
  * Returns: 0 on success, -1 on failure
  *
- * This function generates a PMKID for each cipher suite in the provided array
- * and adds them to the pmkid_list.
+ * This function generates a PMKID for each NDP cipher suite in the provided
+ * array and adds them to the pmkid_list. Cipher suites that are not used for
+ * an ND-TKSA, e.g., the NCS-GTK-* suites, have no ND-PMK and are skipped.
  */
 int nan_crypto_pmkid_list(struct dl_list *pmkid_list, const u8 *raddr,
 			  const u8 *srv_id, const int *cipher_suites,
@@ -752,6 +754,9 @@ int nan_crypto_pmkid_list(struct dl_list *pmkid_list, const u8 *raddr,
 		enum nan_cipher_suite_id csid =
 			(enum nan_cipher_suite_id) cipher_suites[i];
 
+		if (!NAN_CS_IS_VALID_NDP(csid))
+			continue;
+
 		p = os_zalloc(sizeof(*p));
 		if (!p)
 			return -1;
@@ -762,6 +767,7 @@ int nan_crypto_pmkid_list(struct dl_list *pmkid_list, const u8 *raddr,
 			wpa_printf(MSG_DEBUG,
 				   "NAN: Failed to derive PMKID for cipher suite %d",
 				   cipher_suites[i]);
+			os_free(p);
 			nan_crypto_clear_pmkid_list(pmkid_list);
 			return ret;
 		}
@@ -939,4 +945,309 @@ struct wpabuf * nan_crypto_derive_irsa_tag(const u8 *nik, size_t nik_len,
 
 	forced_memzero(tag, sizeof(tag));
 	return tag_buf;
+}
+
+
+/*
+ * DER prefix of an RFC 5480 SubjectPublicKeyInfo for a P-256 public key in
+ * compressed point format:
+ *   SEQUENCE {
+ *     SEQUENCE {
+ *       OID id-ecPublicKey (1.2.840.10045.2.1),
+ *       OID secp256r1 (1.2.840.10045.3.1.7)
+ *     },
+ *     BIT STRING (34 octets, 0 unused bits)
+ *   }
+ *
+ * The 33-octet compressed IPK (Wi-Fi Aware spec R5, Table 36) follows as the
+ * BIT STRING value.
+ */
+static const u8 nan_ipk_spki_prefix[NAN_IPK_SPKI_PREFIX_LEN] = {
+	0x30, 0x39,
+	0x30, 0x13,
+	0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+	0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+	0x03, 0x22, 0x00,
+};
+
+
+static struct crypto_ec_key * nan_crypto_load_ipk(const u8 *ipk)
+{
+	u8 spki[NAN_IPK_SPKI_PREFIX_LEN + NAN_IPK_LEN];
+
+	os_memcpy(spki, nan_ipk_spki_prefix, NAN_IPK_SPKI_PREFIX_LEN);
+	os_memcpy(spki + NAN_IPK_SPKI_PREFIX_LEN, ipk, NAN_IPK_LEN);
+
+	return crypto_ec_key_parse_pub(spki, sizeof(spki));
+}
+
+
+/**
+ * nan_crypto_verify_pkr_signature - Verify a PKR signature
+ * @ipk: Compressed P-256 Individual Public Key
+ * @data: Record after the Length field up to the Record Signature
+ * @data_len: Length of @data
+ * @sig: DER-encoded ECDSA Record Signature
+ * @sig_len: Length of @sig
+ *
+ * The record data covers the fields after Length and excludes Record
+ * Signature, as specified by Wi-Fi Aware spec R5, Table 34.
+ *
+ * Returns: 0 if the signature is valid, -1 otherwise
+ */
+int nan_crypto_verify_pkr_signature(const u8 *ipk,
+				    const u8 *data, size_t data_len,
+				    const u8 *sig, size_t sig_len)
+{
+	struct crypto_ec_key *key = NULL;
+	u8 digest[SHA256_MAC_LEN];
+	int ret = -1;
+
+	if (!ipk || !data || !data_len || !sig || !sig_len) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: PKR signature verify: invalid parameters");
+		return -1;
+	}
+
+	if (nan_crypto_sha256(data, data_len, digest) < 0) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: PKR signature verify: SHA-256 failed");
+		goto out;
+	}
+
+	key = nan_crypto_load_ipk(ipk);
+	if (!key) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: PKR signature verify: failed to load IPK");
+		goto out;
+	}
+
+	ret = crypto_ec_key_verify_signature(key, digest, sizeof(digest), sig,
+					     sig_len) == 1 ? 0 : -1;
+	if (ret)
+		wpa_printf(MSG_DEBUG,
+			   "NAN: PKR signature verify: invalid");
+
+out:
+	crypto_ec_key_deinit(key);
+	return ret;
+}
+
+
+/**
+ * nan_crypto_sign_pkr - Generate a PKR signature
+ * @isk: P-256 Individual Secret Key (NAN_ISK_LEN octets)
+ * @data: Record after the Length field up to the Record Signature
+ * @data_len: Length of @data
+ * Returns: DER-encoded ECDSA signature or %NULL on failure
+ */
+struct wpabuf * nan_crypto_sign_pkr(const u8 *isk, const u8 *data,
+				    size_t data_len)
+{
+	struct crypto_ec_key *key;
+	struct wpabuf *sig = NULL;
+	u8 digest[SHA256_MAC_LEN];
+
+	if (!isk || !data || !data_len)
+		return NULL;
+
+	key = crypto_ec_key_set_priv(19, isk, NAN_ISK_LEN);
+	if (!key) {
+		wpa_printf(MSG_DEBUG, "NAN: PKR signature: failed to load ISK");
+		return NULL;
+	}
+
+	if (nan_crypto_sha256(data, data_len, digest) == 0)
+		sig = crypto_ec_key_sign(key, digest, sizeof(digest));
+	if (!sig)
+		wpa_printf(MSG_DEBUG, "NAN: PKR signature: signing failed");
+
+	crypto_ec_key_deinit(key);
+	return sig;
+}
+
+
+/**
+ * nan_crypto_derive_pkbst_password - Derive the SAE password for PKBST
+ * @ipk_pub: Publisher (Pairing Responder) IPK
+ * @ipk_sub: Subscriber (Pairing Initiator) IPK for mutual PKBST, or %NULL
+ * @initiator_nmi: Pairing Initiator NMI
+ * @responder_nmi: Pairing Responder NMI
+ * @password: Buffer for the NAN_PKBST_PASSWORD_LEN octet password
+ * Returns: 0 on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5 draft v0.0.16, Table 36:
+ * HKDF-Expand(HKDF-Extract(0, IPKp || [IPKs]),
+ *	       "SAE Password Derivation" || Initiator NMI || Responder NMI, 32)
+ */
+int nan_crypto_derive_pkbst_password(const u8 *ipk_pub, const u8 *ipk_sub,
+				     const u8 *initiator_nmi,
+				     const u8 *responder_nmi, u8 *password)
+{
+	int ret;
+	size_t len[2];
+	const u8 *addr[2];
+	u8 salt[SHA256_MAC_LEN], prk[SHA256_MAC_LEN];
+	static const char label[] = "SAE Password Derivation";
+	u8 info[sizeof(label) - 1 + 2 * ETH_ALEN];
+
+	if (!ipk_pub || !initiator_nmi || !responder_nmi || !password)
+		return -1;
+
+	addr[0] = ipk_pub;
+	len[0] = NAN_IPK_LEN;
+	addr[1] = ipk_sub;
+	len[1] = NAN_IPK_LEN;
+	os_memset(salt, 0, sizeof(salt));
+	if (hmac_sha256_vector(salt, sizeof(salt), ipk_sub ? 2 : 1, addr, len,
+			       prk) < 0)
+		return -1;
+
+	os_memcpy(info, label, sizeof(label) - 1);
+	os_memcpy(&info[sizeof(label) - 1], initiator_nmi, ETH_ALEN);
+	os_memcpy(&info[sizeof(label) - 1 + ETH_ALEN], responder_nmi,
+		  ETH_ALEN);
+
+	/* With no label, hmac_sha256_kdf() is HKDF-Expand (RFC 5869) */
+	ret = hmac_sha256_kdf(prk, sizeof(prk), NULL, info, sizeof(info),
+			      password, NAN_PKBST_PASSWORD_LEN);
+	forced_memzero(prk, sizeof(prk));
+	return ret;
+}
+
+
+/**
+ * nan_crypto_build_fkce_input - Build the PKBST identity signature input
+ * @sae: SAE data after both commits have been processed
+ * @ipk: IPK of the signer
+ * @initiator_nmi: Pairing Initiator NMI
+ * @responder_nmi: Pairing Responder NMI
+ * @responder: Whether the local device is the Pairing Responder
+ * Returns: Allocated buffer or %NULL on failure
+ *
+ * Wi-Fi Aware spec R5 draft v0.0.16, Table 36: eleResp || eleInit || scaResp ||
+ * scaInit || IPK || Responder NMI || Initiator NMI. Both sides build the same
+ * input for a given signer.
+ */
+struct wpabuf * nan_crypto_build_fkce_input(const struct sae_data *sae,
+					    const u8 *ipk,
+					    const u8 *initiator_nmi,
+					    const u8 *responder_nmi,
+					    bool responder)
+{
+	const struct sae_temporary_data *tmp = sae ? sae->tmp : NULL;
+	const struct crypto_ec_point *ele_resp, *ele_init;
+	const struct crypto_bignum *sca_resp, *sca_init;
+	struct wpabuf *buf;
+	size_t plen;
+	u8 *pos;
+
+	if (!tmp || !tmp->ec || !ipk || !initiator_nmi || !responder_nmi)
+		return NULL;
+
+	plen = tmp->prime_len;
+	ele_resp = responder ? tmp->own_commit_element_ecc :
+		tmp->peer_commit_element_ecc;
+	ele_init = responder ? tmp->peer_commit_element_ecc :
+		tmp->own_commit_element_ecc;
+	sca_resp = responder ? tmp->own_commit_scalar :
+		sae->peer_commit_scalar;
+	sca_init = responder ? sae->peer_commit_scalar :
+		tmp->own_commit_scalar;
+
+	buf = wpabuf_alloc(6 * plen + NAN_IPK_LEN + 2 * ETH_ALEN);
+	if (!buf)
+		return NULL;
+
+	pos = wpabuf_put(buf, 2 * plen);
+	if (crypto_ec_point_to_bin(tmp->ec, ele_resp, pos, pos + plen) < 0)
+		goto fail;
+	pos = wpabuf_put(buf, 2 * plen);
+	if (crypto_ec_point_to_bin(tmp->ec, ele_init, pos, pos + plen) < 0 ||
+	    crypto_bignum_to_bin(sca_resp, wpabuf_put(buf, plen), plen,
+				 plen) < 0 ||
+	    crypto_bignum_to_bin(sca_init, wpabuf_put(buf, plen), plen,
+				 plen) < 0)
+		goto fail;
+	wpabuf_put_data(buf, ipk, NAN_IPK_LEN);
+	wpabuf_put_data(buf, responder_nmi, ETH_ALEN);
+	wpabuf_put_data(buf, initiator_nmi, ETH_ALEN);
+	return buf;
+
+fail:
+	wpabuf_free(buf);
+	return NULL;
+}
+
+
+/**
+ * nan_crypto_compute_fkce - Compute the PKBST FKCE KeyAuth
+ * @isk: Individual Secret Key of the signer
+ * @input: Output of nan_crypto_build_fkce_input()
+ * Returns: DER-encoded ECDSA signature or %NULL on failure
+ */
+struct wpabuf * nan_crypto_compute_fkce(const u8 *isk,
+					const struct wpabuf *input)
+{
+	if (!input)
+		return NULL;
+	return nan_crypto_sign_pkr(isk, wpabuf_head(input), wpabuf_len(input));
+}
+
+
+/**
+ * nan_crypto_verify_fkce - Verify a received PKBST FKCE KeyAuth
+ * @ipk: IPK of the signer
+ * @input: Output of nan_crypto_build_fkce_input()
+ * @key_auth: Received KeyAuth field
+ * @key_auth_len: Length of @key_auth
+ * Returns: 0 if the signature is valid, -1 otherwise
+ */
+int nan_crypto_verify_fkce(const u8 *ipk, const struct wpabuf *input,
+			   const u8 *key_auth, size_t key_auth_len)
+{
+	if (!input || !key_auth || key_auth_len == 0) {
+		wpa_printf(MSG_DEBUG, "NAN: Invalid FKCE KeyAuth");
+		return -1;
+	}
+
+	return nan_crypto_verify_pkr_signature(ipk, wpabuf_head(input),
+					       wpabuf_len(input),
+					       key_auth, key_auth_len);
+}
+
+
+/**
+ * nan_crypto_derive_pik - Derive the Pairwise Identity Key (PIK)
+ * @nm_kdk: NM-KDK of the pairing
+ * @nm_kdk_len: Length of @nm_kdk
+ * @initiator_nmi: Pairing Initiator NMI
+ * @responder_nmi: Pairing Responder NMI
+ * @pik: Buffer for the NAN_PIK_LEN octet PIK
+ * Returns: 0 on success, -1 on failure
+ *
+ * Wi-Fi Aware spec R5, section 7.6.4.2:
+ * PIK = Truncate-128(KDF-HASH-256(NM-KDK, "Pairwise PIK Derivation",
+ *                    Initiator NMI || Responder NMI)).
+ * The KDF output is 256 bits and that is then truncated to 128 bits, which
+ * differs from requesting a 128-bit output from the KDF.
+ */
+int nan_crypto_derive_pik(const u8 *nm_kdk, size_t nm_kdk_len,
+			  const u8 *initiator_nmi, const u8 *responder_nmi,
+			  u8 *pik)
+{
+	u8 out[SHA256_MAC_LEN];
+	int ret;
+
+	if (!pik)
+		return -1;
+	ret = nan_crypto_derive_from_kdk(nm_kdk, nm_kdk_len,
+					 NAN_CS_PK_PASN_128,
+					 "Pairwise PIK Derivation",
+					 initiator_nmi, responder_nmi,
+					 out, sizeof(out));
+	if (ret == 0)
+		os_memcpy(pik, out, NAN_PIK_LEN);
+	forced_memzero(out, sizeof(out));
+	return ret ? -1 : 0;
 }

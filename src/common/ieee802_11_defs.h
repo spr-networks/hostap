@@ -112,6 +112,11 @@
 
 #define WLAN_AUTH_CHALLENGE_LEN 128
 
+/* Buffer large enough to hold PASN Parameters element carrying
+ * Comeback After subfield and no comeback cookie.
+ */
+#define WLAN_PASN_COMEBACK_INFO_BUF_LEN 32
+
 /* IEEE Std 802.11-2024, 9.4.1.4 (Capability Information field) */
 #define WLAN_CAPABILITY_ESS BIT(0)
 #define WLAN_CAPABILITY_IBSS BIT(1)
@@ -254,6 +259,7 @@
 #define WLAN_STATUS_POW_REQUIRED 166
 #define WLAN_STATUS_UNSUPPORTED_ML_KEM_PARAMETER 167
 #define WLAN_STATUS_INVALID_ML_KEM_PARAMETER 168
+#define WLAN_STATUS_AUTH_REFUSED_TEMPORARILY 169
 
 /* Reason codes (IEEE Std 802.11-2020, 9.4.1.7, Table 9-90) */
 #define WLAN_REASON_UNSPECIFIED 1
@@ -563,6 +569,9 @@
 #define WLAN_EID_EXT_SECURITY_PROFILE 162
 #define WLAN_EID_EXT_POW 164
 
+/* IEEE P802.11bt/D1.0, Table 9-aa4 (Extended Length Element IDs) */
+#define WLAN_EID_EXT_LEN_PQC_PARAMETER 0
+
 /* Extended Capabilities field */
 #define WLAN_EXT_CAPAB_20_40_COEX 0
 #define WLAN_EXT_CAPAB_GLK 1
@@ -647,6 +656,9 @@
 #define WLAN_EXT_CAPAB_KNOWN_STA_IDENTIFICATION 102
 #define WLAN_EXT_CAPAB_EXT_LEN_ELEMENT 117
 
+/* The largest octet in which extended capabilities bits have been defined */
+#define EXT_CAPAB_DEFINED_OCTETS 15
+
 /* Extended RSN Capabilities */
 /* bits 0-3: Field length (n-1) */
 #define WLAN_RSNX_CAPAB_PROTECTED_TWT 4
@@ -695,8 +707,39 @@
 					    * EAP over Auth */
 #define SEC_PROF_OWE			8  /* OWE/None (18) */
 #define SEC_PROF_SAE			9  /* SAE (24) */
-/* 10-119: Reserved */
+/*
+ * PQC profiles, added to Table 9-bb18 by IEEE P802.11bt/D1.0, 9.4.2.365.
+ * The trailing digit is the PQC profile number (see PQC_PROFILE_*).
+ */
+#define SEC_PROF_8021X_PQC_0		16 /* 802.1X PQC (31) */
+#define SEC_PROF_8021X_PQC_1		17 /* 802.1X PQC (31) */
+#define SEC_PROF_8021X_PQC_2		18 /* 802.1X PQC (31) */
+#define SEC_PROF_8021X_PQC_3		19 /* 802.1X PQC (31) */
+#define SEC_PROF_8021X_FT_PQC_0		20 /* 802.1X+FT PQC (32) */
+#define SEC_PROF_8021X_FT_PQC_1		21 /* 802.1X+FT PQC (32) */
+#define SEC_PROF_8021X_FT_PQC_2		22 /* 802.1X+FT PQC (32) */
+#define SEC_PROF_8021X_FT_PQC_3		23 /* 802.1X+FT PQC (32) */
 #define SEC_PROF_MAX			119
+
+/**
+ * sec_prof_bitmap_has_profile - Check whether a profile is set in a bitmap
+ * @bitmap: Security profile bitmap, or %NULL if selection is not constrained
+ * @bitmap_len: Length of @bitmap in octets
+ * @profile: Security profile number to check
+ * Returns: true if @bitmap is %NULL or if @profile is set in @bitmap
+ */
+static inline bool sec_prof_bitmap_has_profile(const u8 *bitmap,
+					       size_t bitmap_len,
+					       unsigned int profile)
+{
+	if (!bitmap)
+		return true;
+
+	if (profile >= bitmap_len * 8)
+		return false;
+
+	return !!(bitmap[profile / 8] & BIT(profile % 8));
+}
 
 static inline bool sec_prof_is_sae(int p)
 {
@@ -901,6 +944,7 @@ static inline bool sec_prof_is_sae(int p)
 #define WLAN_TIMEOUT_REASSOC_DEADLINE 1
 #define WLAN_TIMEOUT_KEY_LIFETIME 2
 #define WLAN_TIMEOUT_ASSOC_COMEBACK 3
+#define WLAN_TIMEOUT_AUTH_COMEBACK 6
 
 /* Interworking element (IEEE Std 802.11-2020, 9.4.2.91) -
  * Access Network Options */
@@ -2768,6 +2812,13 @@ struct ieee80211_he_mu_edca_parameter_set {
 #define RNR_TBTT_INFO_COUNT_VAL(x)                  (((x) & 0xf0) >> 4)
 #define RNR_TBTT_INFO_LEN                           13
 #define RNR_TBTT_INFO_MLD_LEN                       16
+/*
+ * IEEE P802.11bn/D2.0, Table 9-363
+ * 9.4.2.169.2 Neighbor AP Information field
+ * MLD params (3) + Enhanced Critical Updates Information (1)
+ */
+#define RNR_TBTT_INFO_MLD_ECU_LEN                   17
+
 #define RNR_NEIGHBOR_AP_OFFSET_UNKNOWN              255
 /* Figure 9-632a - BSS Parameters subfield format */
 #define RNR_BSS_PARAM_OCT_RECOMMENDED               BIT(0)
@@ -3383,16 +3434,16 @@ struct ieee80211_uhr_capabilities {
 #define UHR_OPER_CTRL_DBE_ENA               0x0008
 #define UHR_OPER_CTRL_DBE_BW_SHIFT		4
 #define UHR_OPER_CTRL_DBE_BW_MASK           0x0070
-#define UHR_OPER_CTRL_DUO_OP_PARAMS_PRES    0x0080
-#define UHR_OPER_CTRL_DPS_OP_PARAMS_PRES    0x0100
-#define UHR_OPER_CTRL_NPCA_OP_PARAMS_PRES   0x0200
-#define UHR_OPER_CTRL_P_EDCA_OP_PARAMS_PRES 0x0400
-#define UHR_OPER_CTRL_DPE_OP_PARAMS_PRES    0x0800
+#define UHR_OPER_CTRL_ELR_RX                0x0080
+#define UHR_OPER_CTRL_DUO_OP_PARAMS_PRES    0x0100
+#define UHR_OPER_CTRL_DPS_OP_PARAMS_PRES    0x0200
+#define UHR_OPER_CTRL_NPCA_OP_PARAMS_PRES   0x0400
+#define UHR_OPER_CTRL_P_EDCA_OP_PARAMS_PRES 0x0800
+#define UHR_OPER_CTRL_DBE_OP_PARAMS_PRES    0x1000
 
 /* UHR Operation element format */
 struct ieee80211_uhr_operation {
 	le16 oper_ctrl; /* UHR Operation Control: UHR_OPER_CTRL_* bits */
-	u8 basic_uhr_mcs_nss_set[4];
 	/* UHR Operations Parameters - variable */
 } STRUCT_PACKED;
 
@@ -3410,14 +3461,25 @@ struct ieee80211_uhr_operation {
 #define IEEE80211_UHR_OPER_MAX_SIZE	\
 	(sizeof(struct ieee80211_uhr_operation) + 1 + 4 + 6 + 3 + 3)
 
-/* IEEE P802.11bn/D1.4, Figure 9-aa4 (NPCA Operation Parameters field format) */
-#define UHR_OPER_PARAMS_NPCA_PRI_CHAN_OFFS		0x0000000F
-#define UHR_OPER_PARAMS_NPCA_NPCA_MIN_DUR_THRESH	0x000000F0
-#define UHR_OPER_PARAMS_NPCA_NPCA_SWITCH_DELAY		0x00003F00
-#define UHR_OPER_PARAMS_NPCA_NPCA_SWITCH_BACK_DELAY	0x000FC000
-#define UHR_OPER_PARAMS_NPCA_INIT_NPCA_QRSC		0x00300000
-#define UHR_OPER_PARAMS_NPCA_MOPLEN_NPCA		0x00400000
-#define UHR_OPER_PARAMS_NPCA_DIS_SUBCH_BITMAP_PRES	0x00800000
+/* IEEE P802.11bn/D1.5, Figure 9-aa6 (NPCA Operation Parameters field format) */
+#define UHR_OPER_PARAMS_NPCA_PRI_CHAN			0x000000FF
+#define UHR_OPER_PARAMS_NPCA_NPCA_MIN_DUR_THRESH	0x00000F00
+#define UHR_OPER_PARAMS_NPCA_NPCA_SWITCH_DELAY		0x0003F000
+#define UHR_OPER_PARAMS_NPCA_NPCA_SWITCH_BACK_DELAY	0x00FC0000
+#define UHR_OPER_PARAMS_NPCA_INIT_NPCA_QRSC		0x03000000
+#define UHR_OPER_PARAMS_NPCA_MOPLEN_NPCA		0x04000000
+#define UHR_OPER_PARAMS_NPCA_DIS_SUBCH_BITMAP_PRES	0x08000000
+
+/* PQC Parameter element - Content Presence field
+ * IEEE P802.11bt/D1.0, Table 9-aa3 (Content Presence field encoding) */
+enum ieee80211_pqc_content_presence {
+	PQC_CONTENT_NONE = 0,
+	PQC_CONTENT_ML_KEM_ENC_KEY = 1,
+	PQC_CONTENT_ML_KEM_CT = 2,
+	PQC_CONTENT_PK_PARAM_AND_ML_KEM_ENC_KEY = 3,
+	PQC_CONTENT_PK_PARAM_AND_ML_KEM_CT = 4,
+	PQC_CONTENT_VENDOR_SPECIFIC = 221,
+};
 
 #ifdef _MSC_VER
 #pragma pack(pop)

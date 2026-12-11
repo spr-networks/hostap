@@ -477,6 +477,11 @@ int tls_connection_set_params(void *tls_ctx, struct tls_connection *conn,
 		return -1;
 	}
 
+	if (params->openssl_sigalgs) {
+		wpa_printf(MSG_INFO, "GnuTLS: openssl_sigalgs not supported");
+		return -1;
+	}
+
 	/* TODO: gnutls_certificate_set_verify_flags(xcred, flags);
 	 * to force peer validation(?) */
 
@@ -730,7 +735,7 @@ static int server_ocsp_status_req(gnutls_session_t session, void *ptr,
 		   "GnuTLS: OCSP status callback - send cached response");
 	resp->data = gnutls_malloc(len);
 	if (!resp->data) {
-		os_free(resp);
+		os_free(cached);
 		return GNUTLS_E_MEMORY_ERROR;
 	}
 

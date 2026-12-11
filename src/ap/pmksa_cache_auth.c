@@ -283,13 +283,14 @@ pmksa_cache_auth_add(struct rsn_pmksa_cache *pmksa,
 		     const u8 *pmk, size_t pmk_len, const u8 *pmkid,
 		     const u8 *kck, size_t kck_len,
 		     const u8 *aa, const u8 *spa, int session_timeout,
-		     struct eapol_state_machine *eapol, int akmp)
+		     struct eapol_state_machine *eapol, int akmp,
+		     enum rsn_hash_alg hash)
 {
 	struct rsn_pmksa_cache_entry *entry;
 
 	entry = pmksa_cache_auth_create_entry(pmk, pmk_len, pmkid, kck, kck_len,
 					      aa, spa, session_timeout, eapol,
-					      akmp);
+					      akmp, hash);
 
 	if (pmksa_cache_auth_add_entry(pmksa, entry) < 0)
 		return NULL;
@@ -318,7 +319,8 @@ struct rsn_pmksa_cache_entry *
 pmksa_cache_auth_create_entry(const u8 *pmk, size_t pmk_len, const u8 *pmkid,
 			      const u8 *kck, size_t kck_len, const u8 *aa,
 			      const u8 *spa, int session_timeout,
-			      struct eapol_state_machine *eapol, int akmp)
+			      struct eapol_state_machine *eapol, int akmp,
+			      enum rsn_hash_alg hash)
 {
 	struct rsn_pmksa_cache_entry *entry;
 	struct os_reltime now;
@@ -345,7 +347,7 @@ pmksa_cache_auth_create_entry(const u8 *pmk, size_t pmk_len, const u8 *pmkid,
 	else if (wpa_key_mgmt_suite_b(akmp))
 		rsn_pmkid_suite_b(kck, kck_len, aa, spa, entry->pmkid);
 	else
-		rsn_pmkid(pmk, pmk_len, aa, spa, entry->pmkid, akmp);
+		rsn_pmkid(pmk, pmk_len, aa, spa, entry->pmkid, akmp, hash);
 	os_get_reltime(&now);
 	entry->expiration = now.sec;
 	if (session_timeout > 0)
@@ -515,6 +517,52 @@ pmksa_cache_auth_get(struct rsn_pmksa_cache *pmksa,
 
 
 /**
+ * pmksa_cache_auth_get_pmkid_only - Fetch a PMKSA cache entry by PMKID only
+ * @pmksa: Pointer to PMKSA cache data from pmksa_cache_auth_init()
+ * @spa: Supplicant address for binding the matched PMKSA entry
+ * @pmkid: PMKID
+ * Returns: Pointer to the PMKSA cache entry or %NULL if no match was found
+ *
+ * Only entries that were added with pmkid_only true are considered. This is
+ * meant to be used after the lookup with the Supplicant address has failed.
+ * A matching entry is bound to @spa, so that it is found by the normal lookup
+ * from then on and it cannot be used by any other Supplicant.
+ */
+struct rsn_pmksa_cache_entry *
+pmksa_cache_auth_get_pmkid_only(struct rsn_pmksa_cache *pmksa,
+				const u8 *spa, const u8 *pmkid)
+{
+	struct rsn_pmksa_cache_entry *entry, *old;
+
+	for (entry = pmksa->pmkid[PMKID_HASH(pmkid)]; entry;
+	     entry = entry->hnext) {
+		if (entry->pmkid_only &&
+		    os_memcmp(entry->pmkid, pmkid, PMKID_LEN) == 0)
+			break;
+	}
+	if (!entry)
+		return NULL;
+
+	/* Replace an old entry for the same STA (if found) */
+	old = pmksa_cache_auth_get(pmksa, spa, NULL);
+	if (old && old != entry) {
+		wpa_printf(MSG_DEBUG, "RSN: Remove old entry for SPA " MACSTR
+			   " due to pmkid_only match", MAC2STR(old->spa));
+		pmksa_cache_free_entry(pmksa, old);
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "RSN: Bind PMKSA cache entry added for " MACSTR " to "
+		   MACSTR,
+		   MAC2STR(entry->spa), MAC2STR(spa));
+	os_memcpy(entry->spa, spa, ETH_ALEN);
+	entry->pmkid_only = false;
+
+	return entry;
+}
+
+
+/**
  * pmksa_cache_get_okc - Fetch a PMKSA cache entry using OKC
  * @pmksa: Pointer to PMKSA cache data from pmksa_cache_auth_init()
  * @aa: Authenticator address
@@ -550,7 +598,8 @@ struct rsn_pmksa_cache_entry * pmksa_cache_get_okc(
 				  new_pmkid);
 		else
 			rsn_pmkid(entry->pmk, entry->pmk_len, aa, spa,
-				  new_pmkid, entry->akmp);
+				  new_pmkid, entry->akmp,
+				  RSN_HASH_NOT_SPECIFIED);
 		if (os_memcmp(new_pmkid, pmkid, PMKID_LEN) == 0)
 			return entry;
 	}

@@ -55,6 +55,8 @@
 #include "dpp_supplicant.h"
 #include "pr_supplicant.h"
 #include "nan_supplicant.h"
+#include "wpas_idp.h"
+#include "wpas_idp_pasn.h"
 
 
 #define MAX_OWE_TRANSITION_BSS_SELECT_COUNT 5
@@ -460,6 +462,10 @@ void wpa_supplicant_mark_disassoc(struct wpa_supplicant *wpa_s)
 	wpabuf_free(wpa_s->pending_eapol_rx);
 	wpa_s->pending_eapol_rx = NULL;
 	wpa_s->ext_auth_to_same_bss = false;
+
+	wpa_s->sel_security_profile = NULL;
+	wpa_sm_set_security_profile(wpa_s->wpa, NULL);
+	wpa_s->security_profile_len = 0;
 }
 
 
@@ -529,7 +535,8 @@ static int wpa_find_assoc_pmkid_okc(struct wpa_supplicant *wpa_s,
 		"RSN: No direct PMKID match found - trying OKC for "
 		MACSTR " to identify driver-derived PMKID", MAC2STR(aa));
 
-	pmksa_cache_derive_pmkid(cur_pmksa, aa, wpa_s->own_addr, derived_pmkid);
+	pmksa_cache_derive_pmkid(cur_pmksa, aa, wpa_s->own_addr, derived_pmkid,
+				 RSN_HASH_NOT_SPECIFIED);
 
 	for (i = 0; i < ie->num_pmkid; i++) {
 		if (os_memcmp(derived_pmkid, ie->pmkid + i * PMKID_LEN,
@@ -823,7 +830,8 @@ static int wpa_supplicant_ssid_bss_match(struct wpa_supplicant *wpa_s,
 		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
 
 	if (sp && ssid->security_profiles &&
-	    security_profile_select_best(sp, ssid->security_profiles)) {
+	    security_profile_select_best(sp, ssid->security_profiles,
+					 NULL, 0)) {
 		if (debug_print)
 			wpa_dbg(wpa_s, MSG_DEBUG,
 				"   selected based on Security Profile element");
@@ -883,7 +891,7 @@ static int wpa_supplicant_ssid_bss_match(struct wpa_supplicant *wpa_s,
 		 */
 		if (sp) {
 			int sp_key_mgmt = security_profile_get_key_mgmt(
-				sp, ssid->key_mgmt);
+				sp, ssid->key_mgmt, ssid->security_profiles);
 
 			if (!sp_key_mgmt ||
 			    !(ssid->pairwise_cipher & WPA_CIPHER_GCMP_256)) {
@@ -899,10 +907,21 @@ static int wpa_supplicant_ssid_bss_match(struct wpa_supplicant *wpa_s,
 						"   Security Profile element overrides RSNE pairwise cipher");
 				ie.pairwise_cipher |= WPA_CIPHER_GCMP_256;
 			}
-			if (!(ie.key_mgmt & ssid->key_mgmt)) {
+			/*
+			 * Add the AKM implied by the advertised security
+			 * profile whenever it matches the local configuration
+			 * or an enabled security profile, even if a weaker
+			 * legacy AKM in the RSNE also matches. This lets the
+			 * stronger profile AKM (e.g., SAE-EXT-KEY for security
+			 * profile 9) be selected instead of the legacy one
+			 * (IEEE P802.11bn/D2.1, Table 9-bb17).
+			 */
+			if ((ssid->key_mgmt & sp_key_mgmt) ||
+			    matches_security_profile_akm(
+				    ssid->security_profiles, sp_key_mgmt)) {
 				if (debug_print)
 					wpa_dbg(wpa_s, MSG_DEBUG,
-						"   Security Profile element overrides RSNE key_mgmt");
+						"   Security Profile element adds profile AKM to RSNE key_mgmt");
 				ie.key_mgmt |= sp_key_mgmt;
 			}
 			/* All defined profiles mandate MFPC=1/MFPR=1 */
@@ -3446,10 +3465,113 @@ static int wpas_fst_update_mbie(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_FST */
 
 
+/*
+ * For SME-in-driver, the driver selects the security profile and adds the
+ * Security Profile element to the (Re)Association Request frame. Update the
+ * selected security profile based on the element in the (Re)Association
+ * Request frame indicated by the driver.
+ */
+static int wpas_update_own_sec_prof(struct wpa_supplicant *wpa_s,
+				    struct wpa_ssid *ssid,
+				    const u8 *req_ies, size_t req_ies_len,
+				    const struct wpa_ie_data *ie)
+{
+	const struct security_profile_entry *sel_sp = NULL;
+	const u8 *sp = NULL, *bitmap;
+	u8 bitmap_len;
+	int i, num = -1;
+
+	/* Keep the local selection if the driver did not indicate the
+	 * (Re)Association Request frame elements */
+	if (!wpas_security_profile_active(wpa_s) || !req_ies)
+		return 0;
+
+	/* No security profile is used without RSNE */
+	if (ie && (ie->proto & WPA_PROTO_RSN))
+		sp = get_ie_ext(req_ies, req_ies_len,
+				WLAN_EID_EXT_SECURITY_PROFILE);
+	if (!sp)
+		goto out;
+
+	/* Reduced RSN Capabilities, Security Profile Indication, and
+	 * Security Profile Bitmap with the length indicated in B0-B3 of the
+	 * Security Profile Indication field */
+	if (sp[1] < 3)
+		goto invalid;
+	bitmap_len = sp[4] & 0x0f;
+	if (sp[1] < 3 + bitmap_len)
+		goto invalid;
+	bitmap = sp + 5;
+
+	/* Only the bit of the selected profile is set by the STA. An empty
+	 * bitmap indicates that no security profile is used. */
+	for (i = 0; i < bitmap_len * 8; i++) {
+		if (!(bitmap[i / 8] & BIT(i % 8)))
+			continue;
+		if (num >= 0)
+			goto invalid;
+		num = i;
+	}
+	if (num < 0)
+		goto out;
+
+	sel_sp = sec_prof_get(num);
+	if (!sel_sp) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"Security Profile: Unknown profile %d in driver-generated AssocReq",
+			num);
+		goto fail;
+	}
+
+	/* Non-PQC security profiles can be selected implicitly based on the
+	 * negotiated parameters regardless of the explicitly enabled
+	 * profiles, but PQC security profiles need to be explicitly
+	 * enabled */
+	if (sec_prof_pqc(num) &&
+	    !sec_prof_list_includes(ssid->security_profiles, num)) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"Security Profile: PQC profile %d in driver-generated AssocReq not enabled in network profile",
+			num);
+		goto fail;
+	}
+
+	if (!(ie->key_mgmt & sel_sp->key_mgmt) ||
+	    ie->pairwise_cipher != sel_sp->pairwise_cipher) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"Security Profile: Profile %d does not match key_mgmt 0x%x pairwise cipher 0x%x in driver-generated AssocReq",
+			num, ie->key_mgmt, ie->pairwise_cipher);
+		goto fail;
+	}
+
+out:
+	if (sel_sp)
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"Security Profile: Driver selected profile %d",
+			sel_sp->number);
+	else if (wpa_s->sel_security_profile)
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"Security Profile: Driver did not select a security profile");
+
+	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SECURITY_PROFILE_ACTIVE,
+			 !!sel_sp);
+	wpa_sm_set_security_profile(wpa_s->wpa, sel_sp);
+	wpa_s->sel_security_profile = sel_sp;
+	return 0;
+
+invalid:
+	wpa_hexdump(MSG_INFO,
+		    "Security Profile: Invalid element in driver-generated AssocReq",
+		    sp, 2 + sp[1]);
+fail:
+	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_INVALID_IE);
+	return -1;
+}
+
+
 static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 					      union wpa_event_data *data)
 {
-	int sel;
+	int sel, key_mgmt;
 	const u8 *p;
 	int l, len;
 	bool found = false;
@@ -3485,7 +3607,10 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 
 	if (!found || wpa_parse_wpa_ie(p, len, &ie) < 0) {
 		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_OCV, 0);
-		return 0;
+		return wpas_update_own_sec_prof(wpa_s, ssid,
+						data->assoc_info.req_ies,
+						data->assoc_info.req_ies_len,
+						NULL);
 	}
 
 	wpa_hexdump(MSG_DEBUG,
@@ -3500,8 +3625,11 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 
 	/* Update AKMP suite from (Re)Association Request frame info */
 	sel = ie.key_mgmt;
-	if (ssid->key_mgmt)
-		sel &= ssid->key_mgmt;
+	key_mgmt = ssid->key_mgmt;
+	if (ssid->security_profiles)
+		key_mgmt |= sec_prof_implied_key_mgmt(ssid->security_profiles);
+	if (key_mgmt)
+		sel &= key_mgmt;
 
 	wpa_dbg(wpa_s, MSG_DEBUG,
 		"WPA: AP key_mgmt 0x%x network key_mgmt 0x%x; available key_mgmt 0x%x",
@@ -3567,6 +3695,11 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 			 wpa_s->pairwise_cipher);
 	wpa_dbg(wpa_s, MSG_DEBUG, "WPA: using PTK %s",
 		wpa_cipher_txt(wpa_s->pairwise_cipher));
+
+	/* Update security profile from (Re)Association Request frame info */
+	if (wpas_update_own_sec_prof(wpa_s, ssid, data->assoc_info.req_ies,
+				     data->assoc_info.req_ies_len, &ie) < 0)
+		return -1;
 
 	/* Update other parameters based on AP's WPA IE/RSNE, if available */
 	if (!bss) {
@@ -3742,6 +3875,14 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 	struct wpabuf *req_mlbuf, *resp_mlbuf;
 
 	wpa_s->connection_set = 0;
+#ifdef CONFIG_PMKSA_PRIVACY
+	/*
+	 * PMKID privacy nonces are valid only for the (Re)Association
+	 * Request/Response frames reported with this association indication.
+	 */
+	wpa_s->pmkid_anonce_set = false;
+	wpa_s->pmkid_snonce_set = false;
+#endif /* CONFIG_PMKSA_PRIVACY */
 
 	if (!req_ies || !resp_ies ||
 	    ieee802_11_parse_elems(req_ies, req_ies_len, &req_elems, 0) ==
@@ -3913,12 +4054,27 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 
 	entry = ptksa_cache_get(wpa_s->ptksa, aa, wpa_s->pairwise_cipher);
 	if (!entry || (entry->auth_alg != WLAN_AUTH_EPPKE &&
-		       entry->auth_alg != WLAN_AUTH_802_1X))
-		return 0;
+		       entry->auth_alg != WLAN_AUTH_802_1X)) {
+		wpa_printf(MSG_INFO,
+			   "ENC_ASSOC: No EPPKE/IEEE 802.1X PTKSA for " MACSTR
+			   " to process encrypted (Re)Association Response frame",
+			   MAC2STR(aa));
+		return -1;
+	}
 
 	wpa_sm_set_ptk_kck_kek(wpa_s->wpa, entry->ptk.hash_alg,
 			       entry->ptk.kck, entry->ptk.kck_len,
 			       entry->ptk.kek, entry->ptk.kek_len);
+
+	/*
+	 * Save the KCK from the completed security association for subsequent
+	 * known STA identification generation.
+	 */
+	wpa_sm_set_last_kck(wpa_s->wpa, entry->ptk.kck, entry->ptk.kck_len,
+			    entry->akmp, entry->ptk.kck_len, aa,
+			    entry->auth_alg == WLAN_AUTH_802_1X ?
+			    RSN_HASH_NOT_SPECIFIED : entry->ptk.hash_alg,
+			    entry->cipher);
 
 #ifdef CONFIG_TESTING_OPTIONS
 	wpa_sm_set_ptk_tk(wpa_s->wpa, entry->ptk.tk, entry->ptk.tk_len);
@@ -3929,6 +4085,7 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 					      WPA_DRIVER_FLAGS2_MLO) &&
 					     wpa_s->valid_links) ?
 					    wpa_s->valid_links : -1,
+					    entry->auth_alg,
 					    resp_ies, resp_ies_len);
 }
 #endif /* CONFIG_ENC_ASSOC */
@@ -4099,19 +4256,6 @@ static int wpa_supplicant_event_associnfo(struct wpa_supplicant *wpa_s,
 	    !(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME))
 		wpa_sm_set_reset_fils_completed(wpa_s->wpa, 1);
 #endif /* CONFIG_FILS */
-
-#ifdef CONFIG_ENC_ASSOC
-	if (wpa_s->assoc_resp_encrypted &&
-	    (wpa_s->drv_flags2 &
-	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
-	    wpas_rx_enc_assoc_resp(wpa_s, wpa_s->valid_links ?
-				   wpa_s->ap_mld_addr : bssid,
-				   data->assoc_info.resp_ies,
-				   data->assoc_info.resp_ies_len) < 0) {
-		wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_UNSPECIFIED);
-		return -1;
-	}
-#endif /* CONFIG_ENC_ASSOC */
 
 #ifdef CONFIG_OWE
 	if (wpa_s->key_mgmt == WPA_KEY_MGMT_OWE &&
@@ -4882,6 +5026,49 @@ out:
 }
 
 
+#ifdef CONFIG_PMKSA_PRIVACY
+static void wpas_pmksa_privacy_assoc(struct wpa_supplicant *wpa_s)
+{
+	struct rsn_pmksa_cache *t = wpa_sm_get_pmksa_cache(wpa_s->wpa);
+	const u8 *addr = wpa_s->valid_links ?
+		wpa_s->ap_mld_addr : wpa_s->bssid;
+	struct rsn_pmksa_cache_entry *e;
+	u8 pmkid[PMKID_LEN];
+	bool privacy;
+
+	privacy = wpa_s->pmkid_anonce_set && wpa_s->pmkid_snonce_set &&
+		wpa_s->assoc_resp_encrypted &&
+		wpa_sm_pmksa_privacy_supported(wpa_s->wpa) &&
+		(wpa_s->drv_flags2 &
+		 WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+		((wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) ||
+		 (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_PMKSA_PRIVACY));
+
+	e = pmksa_cache_get(t, addr, NULL, NULL, 0, wpa_s->key_mgmt);
+	if (e && (e->auth_alg == WLAN_AUTH_EPPKE ||
+		  e->auth_alg == WLAN_AUTH_802_1X)) {
+		/* Allow the PMKSA to be retained over a MAC address change
+		 * only if PMKSA caching privacy was used with the AP. */
+		e->pmksa_caching_privacy = privacy;
+		/* Update the entry through the PMKSA cache so that the driver
+		 * and the external PMKSA store (e.g., Android framework) get
+		 * the new PMKID as well. */
+		if (privacy &&
+		    rsn_pmkid_privacy(wpa_s->pmkid_anonce, wpa_s->pmkid_snonce,
+				      wpa_s->key_mgmt, e->pmk_len, pmkid) == 0)
+			pmksa_cache_update_pmkid(t, e, pmkid);
+	} else if (privacy) {
+		wpa_printf(MSG_DEBUG,
+			   "PMKID privacy: PMKSA cache entry not found for "
+			   MACSTR, MAC2STR(addr));
+	}
+
+	wpa_s->pmkid_anonce_set = false;
+	wpa_s->pmkid_snonce_set = false;
+}
+#endif /* CONFIG_PMKSA_PRIVACY */
+
+
 static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 				      union wpa_event_data *data)
 {
@@ -4946,12 +5133,6 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 	if (!ft_completed)
 		ft_completed = wpa_fils_is_completed(wpa_s->wpa);
 
-	if (!ft_completed)
-		ft_completed = wpa_eppke_is_completed(wpa_s->wpa);
-
-	if (!ft_completed)
-		ft_completed = wpa_eap_over_auth_frame_is_completed(wpa_s->wpa);
-
 	wpa_supplicant_set_state(wpa_s, WPA_ASSOCIATED);
 	if (!ether_addr_equal(bssid, wpa_s->bssid)) {
 		if (os_reltime_initialized(&wpa_s->session_start)) {
@@ -4972,7 +5153,11 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 		os_memset(wpa_s->pending_bssid, 0, ETH_ALEN);
 		wpas_notify_bssid_changed(wpa_s);
 
-		if (wpa_supplicant_dynamic_keys(wpa_s) && !ft_completed) {
+		if (wpa_supplicant_dynamic_keys(wpa_s) &&
+#ifdef CONFIG_ENC_ASSOC
+		    !wpa_s->assoc_resp_encrypted &&
+#endif /* CONFIG_ENC_ASSOC */
+		    !ft_completed) {
 			wpa_clear_keys(wpa_s, bssid);
 		}
 		if (wpa_supplicant_select_config(wpa_s, data) < 0) {
@@ -4994,6 +5179,34 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 			wpa_msg(wpa_s, MSG_WARNING,
 				"WPA/RSN IEs not updated");
 	}
+
+	/*
+	 * Clear EPPKE/EAP over Authentication frame completion state from any
+	 * previous association since roaming does not necessarily go through
+	 * a disassociation indication. The state is set again below if the
+	 * (Re)Association Response frame for this association is encrypted and
+	 * processed successfully.
+	 */
+	wpa_sm_clear_enc_assoc_completed(wpa_s->wpa);
+
+#ifdef CONFIG_ENC_ASSOC
+	if (data && wpa_s->assoc_resp_encrypted &&
+	    (wpa_s->drv_flags2 &
+	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+	    wpas_rx_enc_assoc_resp(wpa_s, wpa_s->valid_links ?
+				   wpa_s->ap_mld_addr : bssid,
+				   data->assoc_info.resp_ies,
+				   data->assoc_info.resp_ies_len) < 0) {
+		wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_UNSPECIFIED);
+		return -1;
+	}
+#endif /* CONFIG_ENC_ASSOC */
+
+	if (!ft_completed)
+		ft_completed = wpa_eppke_is_completed(wpa_s->wpa);
+
+	if (!ft_completed)
+		ft_completed = wpa_eap_over_auth_frame_is_completed(wpa_s->wpa);
 
 	wpas_fst_update_mb_assoc(wpa_s, data);
 
@@ -5020,33 +5233,7 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 	wpa_sm_notify_assoc(wpa_s->wpa, bssid);
 
 #ifdef CONFIG_PMKSA_PRIVACY
-	if (wpa_s->pmkid_anonce_set && wpa_s->pmkid_snonce_set &&
-	    wpa_s->assoc_resp_encrypted &&
-	    wpa_sm_pmksa_privacy_supported(wpa_s->wpa) &&
-	    (wpa_s->drv_flags2 &
-	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
-	    ((wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) ||
-	     (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_PMKSA_PRIVACY))) {
-		struct rsn_pmksa_cache *t = wpa_sm_get_pmksa_cache(wpa_s->wpa);
-		const u8 *addr = wpa_s->valid_links ?
-			wpa_s->ap_mld_addr : wpa_s->bssid;
-		struct rsn_pmksa_cache_entry *e;
-
-		e = pmksa_cache_get(t, addr, NULL, NULL, 0, wpa_s->key_mgmt);
-		if (e && (e->auth_alg == WLAN_AUTH_EPPKE ||
-			  e->auth_alg == WLAN_AUTH_802_1X)) {
-			rsn_pmkid_privacy(wpa_s->pmkid_anonce,
-					  wpa_s->pmkid_snonce,
-					  wpa_s->key_mgmt, e->pmk_len,
-					  e->pmkid);
-		} else {
-			wpa_printf(MSG_DEBUG,
-				   "PMKID privacy: PMKSA cache entry not found for "
-				   MACSTR, MAC2STR(addr));
-		}
-		wpa_s->pmkid_anonce_set = false;
-		wpa_s->pmkid_snonce_set = false;
-	}
+	wpas_pmksa_privacy_assoc(wpa_s);
 #endif /* CONFIG_PMKSA_PRIVACY */
 
 	if (wpa_sm_set_ml_info(wpa_s)) {
@@ -6119,7 +6306,14 @@ void wpa_supplicant_update_channel_list(struct wpa_supplicant *wpa_s,
 			wpa_dbg(ifs, MSG_INFO,
 				"Channel list changed: 6 GHz was enabled");
 
-			ifs->crossed_6ghz_dom = true;
+			/*
+			 * Only force a rescan if the 6 GHz band has not been
+			 * scanned yet, and the last scan was not explicitly
+			 * restricted to specific channels by the caller.
+			 */
+			if (!ifs->last_scan_covered_6ghz &&
+			    !ifs->last_scan_was_restricted)
+				ifs->crossed_6ghz_dom = true;
 		}
 	}
 
@@ -6271,11 +6465,35 @@ static void wpas_event_rx_mgmt_action(struct wpa_supplicant *wpa_s,
 	if ((category == WLAN_ACTION_PUBLIC ||
 	     category == WLAN_ACTION_PROTECTED_DUAL) &&
 	    plen >= 5 && payload[0] == WLAN_PA_VENDOR_SPECIFIC) {
-		/* Drop unprotected unicast NAN frames from paired peers */
+		/*
+		 * Drop unprotected unicast NAN frames from paired peers, except
+		 * the Deauthentication NAF that is always unprotected and is
+		 * verified with a protected SA Query, and IDP termination
+		 * frames. The peer may no longer share the protection state
+		 * required for validation during teardown, so dropping the
+		 * frame could delay session cleanup until timeout.
+		 */
 		if (category == WLAN_ACTION_PUBLIC &&
 		    !is_multicast_ether_addr(mgmt->da) &&
-		    wpas_nan_is_peer_paired(wpa_s, mgmt->sa))
-			return;
+		    wpas_nan_is_peer_paired(wpa_s, mgmt->sa)) {
+			bool naf = plen >= 6 &&
+				WPA_GET_BE32(&payload[1]) ==
+				NAN_NAF_VENDOR_TYPE;
+			bool idp_terminate = false;
+
+#ifdef CONFIG_NAN_IDP
+			idp_terminate = naf &&
+				payload[5] == NAN_SUBTYPE_IDP_TERMINATE;
+#endif /* CONFIG_NAN_IDP */
+			if (!idp_terminate &&
+			    !(naf && payload[5] == NAN_SUBTYPE_DEAUTH))
+				return;
+
+			if (idp_terminate)
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Accepting unprotected IDP termination from "
+					   MACSTR, MAC2STR(mgmt->sa));
+		}
 
 		if  (WPA_GET_BE32(&payload[1]) == NAN_SDF_VENDOR_TYPE) {
 			payload += 5;
@@ -6286,6 +6504,15 @@ static void wpas_event_rx_mgmt_action(struct wpa_supplicant *wpa_s,
 		}
 
 		if (WPA_GET_BE32(&payload[1]) == NAN_NAF_VENDOR_TYPE) {
+			/* Protected Transport carries security sensitive
+			 * information and is only accepted when protected.
+			 */
+			if (category == WLAN_ACTION_PUBLIC && plen >= 6 &&
+			    payload[5] == NAN_SUBTYPE_PROTECTED_TRANSPORT) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Drop unprotected Protected Transport frame");
+				return;
+			}
 			wpas_nan_rx_naf(wpa_s, mgmt, len);
 			return;
 		}
@@ -6525,6 +6752,79 @@ static const char * connect_fail_reason(enum sta_connect_fail_reason_codes code)
 }
 
 
+#ifdef CONFIG_MBO
+
+/*
+ * Check whether retrying on best (a sibling link of the same AP MLD as
+ * reject_bss) is safe, i.e., it does not reduce the number of usable links
+ * compared to the authoritative view anchored on reject_bss.
+ */
+static bool wpas_mlo_safe_sibling_retry(struct wpa_supplicant *wpa_s,
+					struct wpa_bss *reject_bss,
+					struct wpa_bss *best,
+					struct wpa_ssid *ssid)
+{
+	if (!best || !best->valid_links ||
+	    !ether_addr_equal(best->mld_addr, reject_bss->mld_addr))
+		return false;
+
+	return wpa_bss_get_usable_links(wpa_s, best, ssid, NULL) ==
+		wpa_bss_get_usable_links(wpa_s, reject_bss, ssid, NULL);
+}
+
+
+static bool wpas_oce_ml_link_reject(struct wpa_supplicant *wpa_s,
+				    struct wpa_bss *reject_bss)
+{
+	struct wpa_ssid *ssid = wpa_s->current_ssid;
+	struct wpa_ssid *sel_ssid;
+	struct wpa_bss *best;
+
+	if (!reject_bss->valid_links || !ssid)
+		return false;
+
+	/*
+	 * For MLO, do not just blindly retry on another link of the same AP
+	 * MLD. Exclude the rejected link and let the normal ranked selection
+	 * decide:
+	 * 1) If a better/alternate AP (a different AP MLD, or a non-MLD AP) is
+	 *    now the top candidate, let the generic connection-failure path
+	 *    connect to it.
+	 * 2) Only if the top candidate is still a sibling link of this same AP
+	 *    MLD, immediately retry on it instead of waiting for the Retry
+	 *    Delay -- but only if doing so does not reduce the number of
+	 *    usable links compared to the authoritative view anchored on
+	 *    reject_bss.
+	 */
+	wpa_bssid_ignore_add(wpa_s, reject_bss->bssid);
+
+	best = wpa_supplicant_pick_network(wpa_s, &sel_ssid, false);
+
+	if (best &&
+	    wpas_mlo_safe_sibling_retry(wpa_s, reject_bss, best, ssid)) {
+		wpa_printf(MSG_DEBUG,
+			   "MLO: OCE rejection on link %d, no better AP MLD available, retrying on link %d "
+			   MACSTR,
+			   reject_bss->mld_link_id, best->mld_link_id,
+			   MAC2STR(best->bssid));
+		wpas_connect_work_done(wpa_s);
+		wpa_supplicant_mark_disassoc(wpa_s);
+		wpa_supplicant_connect(wpa_s, best, ssid);
+		return true;
+	}
+
+	if (best)
+		wpa_printf(MSG_DEBUG,
+			   "MLO: MBOOCE rejection on link %d, continuing with generic re-selection, best candidate "
+			   MACSTR,
+			   reject_bss->mld_link_id, MAC2STR(best->bssid));
+
+	return false;
+}
+
+#endif /* CONFIG_MBO */
+
+
 static void wpas_event_assoc_reject(struct wpa_supplicant *wpa_s,
 				    union wpa_event_data *data)
 {
@@ -6654,6 +6954,8 @@ static void wpas_event_assoc_reject(struct wpa_supplicant *wpa_s,
 					     reject_bss->bssid,
 					     rssi_rej[3],
 					     rssi_rej[2] + reject_bss->level);
+			if (wpas_oce_ml_link_reject(wpa_s, reject_bss))
+				return;
 		}
 	}
 #endif /* CONFIG_MBO */
@@ -6917,12 +7219,24 @@ static void wpas_link_reconfig(struct wpa_supplicant *wpa_s)
 
 
 #ifdef CONFIG_PASN
+
+#ifdef CONFIG_NAN
+static bool is_nan_cluster_id(const u8 *addr)
+{
+	return WPA_GET_BE24(addr) == OUI_WFA && addr[3] == 0x01;
+}
+#endif /* CONFIG_NAN */
+
+
 static int wpas_pasn_auth(struct wpa_supplicant *wpa_s,
 			  const struct ieee80211_mgmt *mgmt, size_t len,
 			  int freq)
 {
 	struct ieee802_11_elems elems;
 	size_t auth_length;
+#ifdef CONFIG_NAN
+	u16 auth_transaction;
+#endif /* CONFIG_NAN */
 
 	auth_length = IEEE80211_HDRLEN + sizeof(mgmt->u.auth);
 
@@ -6955,12 +7269,42 @@ static int wpas_pasn_auth(struct wpa_supplicant *wpa_s,
 		return wpas_pr_pasn_auth_rx(wpa_s, mgmt, len, freq);
 #endif /* CONFIG_PR */
 #ifdef CONFIG_NAN
-	if (wpa_s->nan && elems.nan_ie && elems.nan_len)
+	auth_transaction = le_to_host16(mgmt->u.auth.auth_transaction);
+	if (wpa_s->nan &&
+	    ((elems.nan_ie && elems.nan_len) ||
+	     (is_nan_cluster_id(mgmt->bssid) &&
+	      auth_transaction == WLAN_AUTH_TR_SEQ_PASN_AUTH3))) {
+#ifdef CONFIG_NAN_IDP
+		if (wpa_s->global->idp) {
+			size_t body_len =
+				len - offsetof(struct ieee80211_mgmt,
+					       u.auth.variable);
+			const u8 *body = mgmt->u.auth.variable;
+			bool is_idp;
+
+			if (auth_transaction == WLAN_AUTH_TR_SEQ_PASN_AUTH3)
+				is_idp = wpas_idp_pasn_has_session_for_peer(
+					wpa_s, mgmt->sa);
+			else
+				is_idp = elems.nan_ie &&
+					wpas_idp_pasn_is_idp_auth_frame(
+						body, body_len);
+
+			if (is_idp)
+				return wpas_idp_pasn_auth_rx(wpa_s, mgmt, len,
+							     freq);
+		}
+#endif /* CONFIG_NAN_IDP */
+		wpa_printf(MSG_DEBUG,
+			   "PASN: Routing NAN transaction %u",
+			   auth_transaction);
 		return wpas_nan_pasn_auth_rx(wpa_s, mgmt, len, freq);
+	}
 #endif /* CONFIG_NAN */
 
 	return wpas_pasn_auth_rx(wpa_s, mgmt, len);
 }
+
 #endif /* CONFIG_PASN */
 
 
@@ -7009,6 +7353,29 @@ static void wpas_roam_status(struct wpa_supplicant *wpa_s,
 		wpa_s->ext_auth_to_same_bss = false;
 		wpabuf_free(wpa_s->pending_eapol_rx);
 		wpa_s->pending_eapol_rx = NULL;
+	}
+}
+
+
+static void wpas_check_last_scan_6ghz(struct wpa_supplicant *wpa_s,
+				      struct scan_info *info)
+{
+	unsigned int i;
+
+	if (info->external_scan)
+		return;
+
+	wpa_s->last_scan_was_restricted = !wpa_s->last_scan_all_chan;
+
+	wpa_s->last_scan_covered_6ghz = false;
+	if (!info->freqs)
+		return;
+
+	for (i = 0; i < info->num_freqs; i++) {
+		if (is_6ghz_freq(info->freqs[i])) {
+			wpa_s->last_scan_covered_6ghz = true;
+			break;
+		}
 	}
 }
 
@@ -7102,12 +7469,15 @@ void wpa_supplicant_event(void *ctx, enum wpa_event_type event,
 				WPA_EVENT_SUBNET_STATUS_UPDATE "status=%u",
 				data->assoc_info.subnet_status);
 		}
+		wpas_idp_event(wpa_s, event);
 		break;
 	case EVENT_DISASSOC:
+		wpas_idp_event(wpa_s, event);
 		wpas_event_disassoc(wpa_s,
 				    data ? &data->disassoc_info : NULL);
 		break;
 	case EVENT_DEAUTH:
+		wpas_idp_event(wpa_s, event);
 #ifdef CONFIG_TESTING_OPTIONS
 		if (wpa_s->ignore_auth_resp) {
 			wpa_printf(MSG_INFO,
@@ -7165,6 +7535,9 @@ void wpa_supplicant_event(void *ctx, enum wpa_event_type event,
 			wpa_s->last_scan_req = NORMAL_SCAN_REQ;
 			break;
 		}
+
+		if (data)
+			wpas_check_last_scan_6ghz(wpa_s, &data->scan_info);
 
 		if (!(data && data->scan_info.external_scan) &&
 		    os_reltime_initialized(&wpa_s->scan_start_time)) {
@@ -7276,6 +7649,15 @@ void wpa_supplicant_event(void *ctx, enum wpa_event_type event,
 			break;
 #endif /* CONFIG_PR */
 #ifdef CONFIG_NAN
+#ifdef CONFIG_NAN_IDP
+		if (wpa_s->global->idp &&
+		    data->tx_status.type == WLAN_FC_TYPE_MGMT &&
+		    data->tx_status.stype == WLAN_FC_STYPE_AUTH &&
+		    wpas_idp_pasn_auth_tx_status(wpa_s, data->tx_status.data,
+						 data->tx_status.data_len,
+						 data->tx_status.ack) == 0)
+			break;
+#endif /* CONFIG_NAN_IDP */
 		if (wpa_s->nan_mgmt &&
 		    data->tx_status.type == WLAN_FC_TYPE_MGMT &&
 		    data->tx_status.stype == WLAN_FC_STYPE_AUTH &&
@@ -7564,6 +7946,11 @@ void wpa_supplicant_event(void *ctx, enum wpa_event_type event,
 					data->rx_mgmt.ssi_signal);
 				break;
 			}
+
+			/* Beacons might also be needed for NAN */
+			if (stype == WLAN_FC_STYPE_BEACON)
+				wpas_nan_rx_beacon(wpa_s, mgmt,
+						   data->rx_mgmt.frame_len);
 
 			if (wpa_s->ifmsh) {
 				mesh_mpm_mgmt_rx(wpa_s, &data->rx_mgmt);

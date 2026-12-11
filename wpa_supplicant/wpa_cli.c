@@ -1457,7 +1457,7 @@ static const char *network_fields[] = {
 	"pcsc", "pin", "engine_id", "key_id", "cert_id", "ca_cert_id",
 	"pin2", "engine2_id", "key2_id", "cert2_id", "ca_cert2_id",
 	"engine", "engine2", "eapol_flags", "sim_num",
-	"openssl_ciphers", "erp",
+	"openssl_ciphers", "openssl_ecdh_curves", "openssl_sigalgs", "erp",
 #endif /* IEEE8021X_EAPOL */
 	"wep_key0", "wep_key1", "wep_key2", "wep_key3",
 	"wep_tx_keyidx", "priority",
@@ -3510,6 +3510,44 @@ static int wpa_cli_cmd_nan_send_nik(struct wpa_ctrl *ctrl, int argc,
 #endif /* CONFIG_NAN */
 
 
+#ifdef CONFIG_NAN_IDP
+
+static int wpa_cli_cmd_idp_request(struct wpa_ctrl *ctrl, int argc,
+				   char *argv[])
+{
+	return wpa_cli_cmd(ctrl, "IDP_REQUEST", 2, argc, argv);
+}
+
+
+static int wpa_cli_cmd_idp_response(struct wpa_ctrl *ctrl, int argc,
+				    char *argv[])
+{
+	return wpa_cli_cmd(ctrl, "IDP_RESPONSE", 2, argc, argv);
+}
+
+
+static int wpa_cli_cmd_idp_terminate(struct wpa_ctrl *ctrl, int argc,
+				     char *argv[])
+{
+	return wpa_cli_cmd(ctrl, "IDP_TERMINATE", 1, argc, argv);
+}
+
+
+static int wpa_cli_cmd_idp_term_response(struct wpa_ctrl *ctrl, int argc,
+					 char *argv[])
+{
+	return wpa_cli_cmd(ctrl, "IDP_TERM_RESPONSE", 2, argc, argv);
+}
+
+
+static int wpa_cli_cmd_idp_list(struct wpa_ctrl *ctrl, int argc, char *argv[])
+{
+	return wpa_ctrl_command(ctrl, "IDP_LIST");
+}
+
+#endif /* CONFIG_NAN_IDP */
+
+
 static int wpa_cli_cmd_generate_new_mac(struct wpa_ctrl *ctrl, int argc,
 					char *argv[])
 {
@@ -3565,7 +3603,7 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 	  cli_cmd_flag_none,
 	  "= exit wpa_cli" },
 	{ "set", wpa_cli_cmd_set, wpa_cli_complete_set,
-	  cli_cmd_flag_none,
+	  cli_cmd_flag_sensitive,
 	  "= set variables (shows list of variables when run without "
 	  "arguments)" },
 	{ "dump", wpa_cli_cmd_dump, NULL,
@@ -4220,7 +4258,7 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 #endif /* CONFIG_DPP2 */
 #ifdef CONFIG_DPP3
 	{ "dpp_push_button", wpa_cli_cmd_dpp_push_button, NULL,
-	  cli_cmd_flag_none,
+	  cli_cmd_flag_sensitive,
 	  "= press DPP push button" },
 #endif /* CONFIG_DPP3 */
 #endif /* CONFIG_DPP */
@@ -4296,7 +4334,7 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 	  "= start/join NAN cluster with current configuration" },
 	{ "nan_stop", wpa_cli_cmd_nan_stop, NULL, cli_cmd_flag_none,
 	  "= stop NAN operation" },
-	{ "nan_set", wpa_cli_cmd_nan_set, NULL, cli_cmd_flag_none,
+	{ "nan_set", wpa_cli_cmd_nan_set, NULL, cli_cmd_flag_sensitive,
 	  "= set NAN configuration variable" },
 	{ "nan_update_conf", wpa_cli_cmd_nan_update_conf, NULL,
 	  cli_cmd_flag_none, "= update NAN configuration" },
@@ -4305,7 +4343,7 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 	  "map_id=<id> [freq:bitmap_hex] = Configure NAN schedule. Clear if no bitmaps provided" },
 	{ "nan_ndp_request", wpa_cli_cmd_nan_ndp_request, NULL,
 	  cli_cmd_flag_sensitive,
-	  "handle=<id> ndi=<ifname> peer_nmi=<nmi> peer_id=<peer_instance_id> [ssi=<hexdata>] [qos=<slots:latency>] [csid = <cipher_suite> <password=<string>|pmk=<hex>>] = Request NAN data path" },
+	  "handle=<id> ndi=<ifname> peer_nmi=<nmi> peer_id=<peer_instance_id> [ssi=<hexdata>] [qos=<slots:latency>] [csid = <cipher_suite> <password=<string>|pmk=<hex>>] [immutable=<freq>:<bitmap_hex>] = Request NAN data path" },
 	{ "nan_ndp_response", wpa_cli_cmd_nan_ndp_response, NULL,
 	  cli_cmd_flag_sensitive,
 	  "accept|reject peer_nmi=<nmi> [reason_code=<reject_reason>] [ndi=<ifname> handle=<service_handle> init_ndi=<ndi> ndp_id=<id> [ssi=<hexdata>] [qos=<slots:latency>] [csid=<csid> <password=<string>|pmk=<hex>]] = Respond to NAN data path request" },
@@ -4335,6 +4373,22 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 	  " = <peer_mac> = Send deferred NAN NIK follow-up to peer" },
 #endif /* CONFIG_PASN */
 #endif /* CONFIG_NAN */
+#ifdef CONFIG_NAN_IDP
+	{ "idp_request", wpa_cli_cmd_idp_request, NULL,
+	  cli_cmd_flag_none,
+	  "peer=<MAC address> role=<ap|sta> [handle=<h>] [instance_id=<id>] [freq=<MHz>] [discoverable=<0|1>] = Set up an IDP link with a NAN peer" },
+	{ "idp_response", wpa_cli_cmd_idp_response, NULL,
+	  cli_cmd_flag_none,
+	  "peer=<MAC address> <accept|reject> [handle=<h>] [freq=<MHz>] [discoverable=<0|1>] = Answer an incoming IDP request" },
+	{ "idp_list", wpa_cli_cmd_idp_list, NULL,
+	  cli_cmd_flag_none, "= List IDP sessions" },
+	{ "idp_terminate", wpa_cli_cmd_idp_terminate, NULL,
+	  cli_cmd_flag_none,
+	  "peer=<MAC address> [mode=<2|3>] [ndp=<0|1>] [reason=<0-3>] = Tear down an IDP link" },
+	{ "idp_term_response", wpa_cli_cmd_idp_term_response, NULL,
+	  cli_cmd_flag_none,
+		"peer=<MAC address> <accept|reject> = Answer a peer's IDP termination request" },
+#endif /* CONFIG_NAN_IDP */
 	{ "new_random_mac_address", wpa_cli_cmd_generate_new_mac, NULL,
 	  cli_cmd_flag_none, "= Generate new random MAC address" },
 	{ NULL, NULL, NULL, cli_cmd_flag_none, NULL }
@@ -4372,9 +4426,17 @@ static void print_help(const char *cmd)
 
 static int wpa_cli_edit_filter_history_cb(void *ctx, const char *cmd)
 {
-	const char *c, *delim;
-	int n;
+	const char *delim;
 	size_t len;
+	int count;
+	const struct wpa_cli_cmd *w_cmd, *match = NULL;
+
+	if (os_strncasecmp(cmd, "IFNAME=", 7) == 0) {
+		const char *pos = os_strchr(cmd, ' ');
+
+		if (pos)
+			cmd = pos + 1;
+	}
 
 	delim = os_strchr(cmd, ' ');
 	if (delim)
@@ -4382,12 +4444,25 @@ static int wpa_cli_edit_filter_history_cb(void *ctx, const char *cmd)
 	else
 		len = os_strlen(cmd);
 
-	for (n = 0; (c = wpa_cli_commands[n].cmd); n++) {
-		if (os_strncasecmp(cmd, c, len) == 0 && len == os_strlen(c))
-			return (wpa_cli_commands[n].flags &
-				cli_cmd_flag_sensitive);
+	count = 0;
+	w_cmd = wpa_cli_commands;
+	while (w_cmd->cmd) {
+		if (os_strncasecmp(w_cmd->cmd, cmd, len) == 0) {
+			match = w_cmd;
+			if (os_strlen(w_cmd->cmd) == len) {
+				/* we have an exact match */
+				count = 1;
+				break;
+			}
+			count++;
+		}
+		w_cmd++;
 	}
-	return 0;
+
+	if (count != 1 || !match)
+		return 1;
+
+	return (match->flags & cli_cmd_flag_sensitive);
 }
 
 

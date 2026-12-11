@@ -27,12 +27,17 @@ from hwsim import HWSimRadio
 from utils import *
 from wpasupplicant import WpaSupplicant
 from wlantest import WlantestCapture
+from test_cert_check import add_server_cert_extensions
 
+import datetime
 try:
-    import OpenSSL
-    openssl_imported = True
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    cryptography_imported = True
 except ImportError:
-    openssl_imported = False
+    cryptography_imported = False
 
 def check_dpp_capab(dev, brainpool=False, min_ver=1):
     if "UNKNOWN COMMAND" in dev.request("DPP_BOOTSTRAP_GET_URI 0"):
@@ -1491,39 +1496,20 @@ def test_dpp_config_error_legacy_too_short_psk(dev, apdev):
     conf = '{"wi-fi_tech":"infra","discovery":{"ssid":"test"},"cred":{"akm":"psk","psk_hex":"%s"}}' % (31*"12")
     run_dpp_config_error(dev, apdev, conf)
 
-def get_der_int_32(val):
-    a, b = struct.unpack('BB', val[0:2])
-    if a != 0x02:
-        raise Exception("Invalid DER encoding of INTEGER")
-    if b > len(val) - 2:
-        raise Exception("Invalid length of INTEGER (truncated)")
-    val = val[2:]
-    if b == 32:
-        r = val[0:32]
-    elif b == 33:
-        if val[0] != 0:
-            raise Exception("Too large INTEGER (32)")
-        r = val[1:33]
-    elif b < 32:
-        r = (32 - b) * b'\x00' + val[0:b]
-    else:
-        raise Exception("Invalid length of INTEGER (32): %d" % b)
-    return r, val[b:]
+if cryptography_imported:
+    _ecdsa_hash_algs = {"sha256": hashes.SHA256(),
+                        "sha384": hashes.SHA384(),
+                        "sha512": hashes.SHA512()}
 
 def ecdsa_sign(pkey, message, alg="sha256"):
-    sign = OpenSSL.crypto.sign(pkey, message, alg)
+    if isinstance(message, str):
+        message = message.encode()
+    sign = pkey.sign(message, ec.ECDSA(_ecdsa_hash_algs[alg]))
     logger.debug("sign=" + binascii.hexlify(sign).decode())
-    a, b = struct.unpack('BB', sign[0:2])
-    if a != 0x30:
-        raise Exception("Invalid DER encoding of ECDSA signature")
-    if b != len(sign) - 2:
-        raise Exception("Invalid length of ECDSA signature")
-    sign = sign[2:]
-
-    r, sign = get_der_int_32(sign)
-    s, sign = get_der_int_32(sign)
-    if len(sign) != 0:
-        raise Exception("Extra data at the end of ECDSA signature")
+    r, s = decode_dss_signature(sign)
+    size = (pkey.curve.key_size + 7) // 8
+    r = r.to_bytes(size, 'big')
+    s = s.to_bytes(size, 'big')
 
     logger.info("r=" + binascii.hexlify(r).decode())
     logger.info("s=" + binascii.hexlify(s).decode())
@@ -1541,10 +1527,9 @@ p256_pub_key_y = binascii.unhexlify("c9e75a76984a169f4dcde9746f4c2f86ed63e897d36
 def run_dpp_config_connector(dev, apdev, expiry=None, payload=None,
                              skip_net_access_key_mismatch=True,
                              conf_failure=True):
-    if not openssl_imported:
-        raise HwsimSkip("OpenSSL python method not available")
-    pkey = OpenSSL.crypto.load_privatekey(OpenSSL.crypto.FILETYPE_PEM,
-                                          p256_priv_key)
+    if not cryptography_imported:
+        raise HwsimSkip("cryptography python module not available")
+    pkey = serialization.load_pem_private_key(p256_priv_key.encode(), None)
     x = base64.urlsafe_b64encode(p256_pub_key_x).decode().rstrip('=')
     y = base64.urlsafe_b64encode(p256_pub_key_y).decode().rstrip('=')
 
@@ -1927,7 +1912,6 @@ def test_dpp_and_sae_akm(dev, apdev):
     if val != "DPP":
         raise Exception("Unexpected key_mgmt for DPP: " + val)
 
-    dev[1].request("SET sae_groups ")
     id = dev[1].connect("dpp+sae", key_mgmt="SAE", scan_freq="2412",
                         ieee80211w="2", psk="sae-password")
     val = dev[1].get_status_field("key_mgmt")
@@ -2069,8 +2053,6 @@ def run_dpp_ap_config(dev, apdev, curve=None, conf_curve=None,
     if sae:
         check_sae_capab(dev[0])
         check_sae_capab(dev[1])
-        dev[0].set("sae_groups", "")
-        dev[1].set("sae_groups", "")
 
     brainpool = (curve and "BP-" in curve) or \
         (conf_curve and "BP-" in conf_curve)
@@ -2378,7 +2360,6 @@ def run_dpp_auto_connect_legacy(dev, apdev, conf='sta-psk',
 
     hapd = hostapd.add_ap(apdev[0], params)
 
-    dev[0].request("SET sae_groups ")
     dev[0].set("dpp_config_processing", "2")
     id0 = dev[0].dpp_bootstrap_gen(chan="81/1", mac=True)
     uri0 = dev[0].request("DPP_BOOTSTRAP_GET_URI %d" % id0)
@@ -5761,7 +5742,6 @@ def run_dpp_legacy_and_dpp_akm(dev, apdev):
     except:
         raise HwsimSkip("DPP not supported")
 
-    dev[0].request("SET sae_groups ")
     conf_id = dev[1].dpp_configurator_add(key=csign)
     dev[0].set("dpp_config_processing", "1")
     id0 = dev[0].dpp_bootstrap_gen(chan="81/1", mac=True)
@@ -6483,7 +6463,6 @@ def run_dpp_conn_status(dev, apdev, result=0, assoc_reject=False):
         except:
             raise HwsimSkip("DPP not supported")
 
-    dev[0].request("SET sae_groups ")
     dev[0].set("dpp_config_processing", "2")
     id0 = dev[0].dpp_bootstrap_gen(chan="81/1", mac=True)
     uri0 = dev[0].request("DPP_BOOTSTRAP_GET_URI %d" % id0)
@@ -7281,10 +7260,6 @@ def run_dpp_reconfig_connector(dev, apdev, conf_curve=None,
     n_csign = dev[0].get_network(id, "dpp_csign")
     if n_csign.strip('"') != csign:
         raise Exception("csign mismatch: %s %s" % (n_csign, csign))
-    n_net_access_key = dev[0].get_network(id, "dpp_netaccesskey")
-    if n_net_access_key.strip('"') != net_access_key:
-        raise Exception("net_access_key mismatch: %s %s" % (n_net_access_key,
-                                                            net_access_key))
 
     dev[0].request("DISCONNECT")
     dev[0].wait_disconnected()
@@ -7441,27 +7416,17 @@ def test_dpp_qr_code_auth_rand_mac_addr(dev, apdev):
         dev[0].set("gas_rand_mac_addr", "0")
 
 def dpp_sign_cert(cacert, cakey, csr_der):
-    csr = OpenSSL.crypto.load_certificate_request(OpenSSL.crypto.FILETYPE_ASN1,
-                                                  csr_der)
-    cert = OpenSSL.crypto.X509()
-    cert.set_serial_number(12345)
-    cert.gmtime_adj_notBefore(-10)
-    cert.gmtime_adj_notAfter(100000)
-    cert.set_pubkey(csr.get_pubkey())
-    dn = csr.get_subject()
-    cert.set_subject(dn)
-    cert.set_version(2)
-    cert.add_extensions([
-        OpenSSL.crypto.X509Extension(b"basicConstraints", True,
-                                     b"CA:FALSE"),
-        OpenSSL.crypto.X509Extension(b"subjectKeyIdentifier", False,
-                                     b"hash", subject=cert),
-        OpenSSL.crypto.X509Extension(b"authorityKeyIdentifier", False,
-                                     b"keyid:always", issuer=cacert),
-    ])
-    cert.set_issuer(cacert.get_subject())
-    cert.sign(cakey, "sha256")
-    return cert
+    csr = x509.load_der_x509_csr(csr_der)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    builder = x509.CertificateBuilder()
+    builder = builder.subject_name(csr.subject)
+    builder = builder.issuer_name(cacert.subject)
+    builder = builder.public_key(csr.public_key())
+    builder = builder.serial_number(12345)
+    builder = builder.not_valid_before(now - datetime.timedelta(seconds=10))
+    builder = builder.not_valid_after(now + datetime.timedelta(seconds=100000))
+    builder = add_server_cert_extensions(builder, csr.public_key(), cacert)
+    return builder.sign(private_key=cakey, algorithm=hashes.SHA256())
 
 def test_dpp_enterprise(dev, apdev, params):
     """DPP and enterprise EAP-TLS provisioning"""
@@ -7479,17 +7444,21 @@ def test_dpp_enterprise_5000ms(dev, apdev, params):
     """DPP and enterprise EAP-TLS provisioning (5000 ms CA delay)"""
     dpp_enterprise(dev, apdev, params, 5)
 
-def dpp_enterprise(dev, apdev, params, ca_delay):
+def dpp_enterprise(dev, apdev, params, ca_delay, dpp_test=0, ca_wait=None):
     check_dpp_capab(dev[0], min_ver=2)
     try:
         dev[0].set("dpp_config_processing", "2")
-        run_dpp_enterprise(dev, apdev, params, ca_delay=ca_delay)
+        if dpp_test:
+            dev[1].set("dpp_test", str(dpp_test))
+        run_dpp_enterprise(dev, apdev, params, ca_delay=ca_delay,
+                           ca_wait=ca_wait)
     finally:
         dev[0].set("dpp_config_processing", "0", allow_fail=True)
+        dev[1].set("dpp_test", "0", allow_fail=True)
 
-def run_dpp_enterprise(dev, apdev, params, ca_delay=0):
-    if not openssl_imported:
-        raise HwsimSkip("OpenSSL python method not available")
+def run_dpp_enterprise(dev, apdev, params, ca_delay=0, ca_wait=None):
+    if not cryptography_imported:
+        raise HwsimSkip("cryptography python module not available")
     check_dpp_capab(dev[0])
     check_dpp_capab(dev[1])
 
@@ -7509,13 +7478,10 @@ def run_dpp_enterprise(dev, apdev, params, ca_delay=0):
     hapd = hostapd.add_ap(apdev[0], params)
 
     with open("auth_serv/ec-ca.pem", "rb") as f:
-        res = f.read()
-        cacert = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_PEM,
-                                                 res)
+        cacert = x509.load_pem_x509_certificate(f.read())
 
     with open("auth_serv/ec-ca.key", "rb") as f:
-        res = f.read()
-        cakey = OpenSSL.crypto.load_privatekey(OpenSSL.crypto.FILETYPE_PEM, res)
+        cakey = serialization.load_pem_private_key(f.read(), None)
 
     conf_id = dev[1].dpp_configurator_add()
     id0 = dev[0].dpp_bootstrap_gen(chan="81/1", mac=True)
@@ -7538,14 +7504,15 @@ def run_dpp_enterprise(dev, apdev, params, ca_delay=0):
     csr = base64.b64decode(csr.encode())
     logger.info("CSR: " + binascii.hexlify(csr).decode())
 
-    if ca_delay:
+    if ca_wait:
+        ca_wait(dev[1])
+    elif ca_delay:
         logger.info("Wait for %d s before signing" % ca_delay)
         time.sleep(ca_delay)
 
     cert = dpp_sign_cert(cacert, cakey, csr)
     with open(cert_file, 'wb') as f:
-        f.write(OpenSSL.crypto.dump_certificate(OpenSSL.crypto.FILETYPE_PEM,
-                                                cert))
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
     subprocess.check_call(['openssl', 'crl2pkcs7', '-nocrl',
                            '-certfile', cert_file,
                            '-certfile', 'auth_serv/ec-ca.pem',
@@ -7639,10 +7606,70 @@ def test_dpp_enterprise_reject(dev, apdev, params):
     if "DPP-CONF-FAILED" not in ev:
         raise Exception("DPP configuration did not fail (Enrollee)")
 
+def dpp_gas_relay_process(dev, msg):
+    cmd = "MGMT_RX_PROCESS freq={} datarate={} ssi_signal={} frame={}".format(
+        msg['freq'], msg['datarate'], msg['ssi_signal'],
+        binascii.hexlify(msg['frame']).decode())
+    if "OK" not in dev.request(cmd):
+        raise Exception("MGMT_RX_PROCESS failed")
+
+def dpp_gas_relay(dev, hold=None, duration=4):
+    # Pass on the Configurator's received frames during the CA delay, but
+    # drop the second GAS Comeback Request, or hold it for hold seconds. The
+    # Enrollee must keep its dialog token.
+    dev.set("ext_mgmt_frame_handling", "1")
+    count = 0
+    try:
+        end = time.time() + duration
+        while True:
+            ev = dev.wait_event(["MGMT-RX"], timeout=0.1)
+            if ev is None:
+                # Stop only when no frame is pending
+                if time.time() >= end:
+                    break
+                continue
+            msg = dev.mgmt_rx_parse(ev)
+            categ, action = struct.unpack('BB', msg['payload'][0:2])
+            if count >= 2 and categ == 4 and action == 10:
+                raise Exception("GAS query restarted with a new dialog token")
+            if categ == 4 and action == 12:
+                count += 1
+                if count == 2:
+                    if hold is None:
+                        continue
+                    time.sleep(hold)
+            dpp_gas_relay_process(dev, msg)
+    finally:
+        dev.set("ext_mgmt_frame_handling", "0")
+    if count < 2:
+        raise Exception("No GAS Comeback Request to drop or hold")
+
+def test_dpp_enterprise_gas_lost_wait_ack(dev, apdev, params):
+    """DPP and enterprise EAP-TLS provisioning with a GAS comeback ACK lost"""
+    # DPP_TEST_GAS_COMEBACK_WAIT_NO_ACK
+    dpp_enterprise(dev, apdev, params, 1, dpp_test=101)
+    with open(os.path.join(params['logdir'], 'log1'), 'r') as f:
+        log = f.read()
+    if "TESTING - comeback delay response not ACKed" not in log:
+        raise Exception("Comeback delay response ACK was not dropped")
+    if "No pending GAS response" in log:
+        raise Exception("Configurator dropped the GAS exchange")
+
+def test_dpp_enterprise_gas_missed_comeback(dev, apdev, params):
+    """DPP and enterprise EAP-TLS provisioning with a GAS comeback missed"""
+    # The request is sent again 5 s after the dropped one
+    dpp_enterprise(dev, apdev, params, 0,
+                   ca_wait=lambda dev: dpp_gas_relay(dev, duration=6))
+
+def test_dpp_enterprise_gas_held_comeback(dev, apdev, params):
+    """DPP and enterprise EAP-TLS provisioning with a GAS comeback held"""
+    dpp_enterprise(dev, apdev, params, 0,
+                   ca_wait=lambda dev: dpp_gas_relay(dev, hold=2.5))
+
 def test_dpp_enterprise_tcp(dev, apdev, params):
     """DPP over TCP for enterprise provisioning"""
-    if not openssl_imported:
-        raise HwsimSkip("OpenSSL python method not available")
+    if not cryptography_imported:
+        raise HwsimSkip("cryptography python module not available")
 
     try:
         run_dpp_enterprise_tcp(dev, apdev, params)
@@ -7679,13 +7706,10 @@ def run_dpp_enterprise_tcp_end(params, dev, wt):
     pkcs7_file = params['prefix'] + ".pkcs7.der"
 
     with open("auth_serv/ec-ca.pem", "rb") as f:
-        res = f.read()
-        cacert = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_PEM,
-                                                 res)
+        cacert = x509.load_pem_x509_certificate(f.read())
 
     with open("auth_serv/ec-ca.key", "rb") as f:
-        res = f.read()
-        cakey = OpenSSL.crypto.load_privatekey(OpenSSL.crypto.FILETYPE_PEM, res)
+        cakey = serialization.load_pem_private_key(f.read(), None)
 
     ev = dev[1].wait_event(["DPP-CSR"], timeout=10)
     if ev is None:
@@ -7700,8 +7724,7 @@ def run_dpp_enterprise_tcp_end(params, dev, wt):
 
     cert = dpp_sign_cert(cacert, cakey, csr)
     with open(cert_file, 'wb') as f:
-        f.write(OpenSSL.crypto.dump_certificate(OpenSSL.crypto.FILETYPE_PEM,
-                                                cert))
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
     subprocess.check_call(['openssl', 'crl2pkcs7', '-nocrl',
                            '-certfile', cert_file,
                            '-certfile', 'auth_serv/ec-ca.pem',
@@ -7729,8 +7752,8 @@ def run_dpp_enterprise_tcp_end(params, dev, wt):
 
 def test_dpp_enterprise_tcp2(dev, apdev, params):
     """DPP over TCP for enterprise provisioning (Controller initiating)"""
-    if not openssl_imported:
-        raise HwsimSkip("OpenSSL python method not available")
+    if not cryptography_imported:
+        raise HwsimSkip("cryptography python module not available")
 
     try:
         run_dpp_enterprise_tcp2(dev, apdev, params)

@@ -31,6 +31,9 @@
 #else /* OpenSSL version >= 3.0 */
 #include <openssl/cmac.h>
 #endif /* OpenSSL version >= 3.0 */
+#ifdef OPENSSL_IS_BORINGSSL
+#include <openssl/bytestring.h>
+#endif /* OPENSSL_IS_BORINGSSL */
 #ifdef CONFIG_DPP3
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
 #include <openssl/hpke.h>
@@ -1385,6 +1388,7 @@ void dh5_free(void *ctx)
 struct crypto_hash {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 	EVP_MAC_CTX *ctx;
+	EVP_MD_CTX *md_ctx;
 #else /* OpenSSL version >= 3.0 */
 	HMAC_CTX *ctx;
 #endif /* OpenSSL version >= 3.0 */
@@ -1397,9 +1401,10 @@ struct crypto_hash * crypto_hash_init(enum crypto_hash_alg alg, const u8 *key,
 {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 	struct crypto_hash *ctx;
-	EVP_MAC *mac;
+	EVP_MAC *mac = NULL;
 	OSSL_PARAM params[2];
 	char *a = NULL;
+	const EVP_MD *md_type = NULL;
 
 	switch (alg) {
 #ifndef OPENSSL_NO_MD5
@@ -1414,13 +1419,53 @@ struct crypto_hash * crypto_hash_init(enum crypto_hash_alg alg, const u8 *key,
 #endif /* OPENSSL_NO_SHA */
 #ifndef OPENSSL_NO_SHA256
 #ifdef CONFIG_SHA256
+	case CRYPTO_HASH_ALG_SHA256:
+		md_type = EVP_sha256();
+		break;
 	case CRYPTO_HASH_ALG_HMAC_SHA256:
 		a = "SHA256";
 		break;
 #endif /* CONFIG_SHA256 */
 #endif /* OPENSSL_NO_SHA256 */
+#ifndef OPENSSL_NO_SHA384
+#ifdef CONFIG_SHA384
+	case CRYPTO_HASH_ALG_SHA384:
+		md_type = EVP_sha384();
+		break;
+#endif /* CONFIG_SHA384 */
+#endif /* OPENSSL_NO_SHA384 */
+#ifndef OPENSSL_NO_SHA512
+#ifdef CONFIG_SHA512
+	case CRYPTO_HASH_ALG_SHA512:
+		md_type = EVP_sha512();
+		break;
+#endif /* CONFIG_SHA512 */
+#endif /* OPENSSL_NO_SHA512 */
 	default:
 		return NULL;
+	}
+
+	ctx = os_zalloc(sizeof(*ctx));
+	if (!ctx)
+		goto fail;
+
+	if (md_type) {
+		ctx->md_ctx = EVP_MD_CTX_new();
+		if (!ctx->md_ctx) {
+			os_free(ctx);
+			return NULL;
+		}
+
+		if (!EVP_DigestInit_ex(ctx->md_ctx, md_type, NULL)) {
+			wpa_printf(MSG_ERROR,
+				   "OpenSSL: EVP_DigestInit_ex failed: %s",
+				   ERR_error_string(ERR_get_error(), NULL));
+			EVP_MD_CTX_free(ctx->md_ctx);
+			os_free(ctx);
+			return NULL;
+		}
+
+		return ctx;
 	}
 
 	mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
@@ -1430,9 +1475,6 @@ struct crypto_hash * crypto_hash_init(enum crypto_hash_alg alg, const u8 *key,
 	params[0] = OSSL_PARAM_construct_utf8_string("digest", a, 0);
 	params[1] = OSSL_PARAM_construct_end();
 
-	ctx = os_zalloc(sizeof(*ctx));
-	if (!ctx)
-		goto fail;
 	ctx->ctx = EVP_MAC_CTX_new(mac);
 	if (!ctx->ctx) {
 		os_free(ctx);
@@ -1504,7 +1546,9 @@ void crypto_hash_update(struct crypto_hash *ctx, const u8 *data, size_t len)
 	if (ctx == NULL)
 		return;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
-	if (!EVP_MAC_update(ctx->ctx, data, len))
+	if (ctx->ctx && !EVP_MAC_update(ctx->ctx, data, len))
+		ctx->failed = true;
+	if (ctx->md_ctx && !EVP_DigestUpdate(ctx->md_ctx, data, len))
 		ctx->failed = true;
 #else /* OpenSSL version >= 3.0 */
 	if (!HMAC_Update(ctx->ctx, data, len))
@@ -1525,8 +1569,22 @@ int crypto_hash_finish(struct crypto_hash *ctx, u8 *mac, size_t *len)
 
 	if (!mac || !len) {
 		EVP_MAC_CTX_free(ctx->ctx);
+		EVP_MD_CTX_free(ctx->md_ctx);
 		bin_clear_free(ctx, sizeof(*ctx));
 		return 0;
+	}
+
+	if (ctx->md_ctx) {
+		unsigned int hlen;
+
+		res = EVP_DigestFinal(ctx->md_ctx, mac, &hlen);
+		if (res != 1) {
+			EVP_MD_CTX_free(ctx->md_ctx);
+			bin_clear_free(ctx, sizeof(*ctx));
+			return -1;
+		}
+		mdlen = hlen;
+		goto done;
 	}
 
 	res = EVP_MAC_final(ctx->ctx, NULL, &mdlen, 0);
@@ -1537,6 +1595,7 @@ int crypto_hash_finish(struct crypto_hash *ctx, u8 *mac, size_t *len)
 	}
 	res = EVP_MAC_final(ctx->ctx, mac, &mdlen, mdlen);
 	EVP_MAC_CTX_free(ctx->ctx);
+done:
 	failed = ctx->failed;
 	bin_clear_free(ctx, sizeof(*ctx));
 
@@ -3033,6 +3092,15 @@ struct wpabuf * crypto_ecdh_set_peerkey(struct crypto_ecdh *ecdh, int inc_y,
 	size_t secret_len;
 	EC_POINT *pub;
 	EC_KEY *eckey = NULL;
+	size_t prime_len;
+
+	prime_len = crypto_ec_prime_len(ecdh->ec);
+	if (len != (inc_y ? 2 * prime_len : prime_len)) {
+		wpa_printf(MSG_INFO,
+			   "OpenSSL: Unexpected ECDH peer public key length %zu (expected %zu)",
+			   len, inc_y ? 2 * prime_len : prime_len);
+		return NULL;
+	}
 
 	x = BN_bin2bn(key, inc_y ? len / 2 : len, NULL);
 	pub = EC_POINT_new(ecdh->ec->group);
@@ -3611,7 +3679,7 @@ void crypto_ec_key_deinit(struct crypto_ec_key *key)
 }
 
 
-#ifdef OPENSSL_IS_BORINGSSL
+#if defined(OPENSSL_IS_BORINGSSL) && BORINGSSL_API_VERSION < 45
 
 /* BoringSSL version of i2d_PUBKEY() always outputs public EC key using
  * uncompressed form so define a custom function to export EC pubkey using
@@ -3635,7 +3703,7 @@ ASN1_SEQUENCE(EC_COMP_PUBKEY) = {
 
 IMPLEMENT_ASN1_FUNCTIONS(EC_COMP_PUBKEY);
 
-#endif /* OPENSSL_IS_BORINGSSL */
+#endif /* OPENSSL_IS_BORINGSSL && BORINGSSL_API_VERSION < 45 */
 
 
 struct wpabuf * crypto_ec_key_get_subject_public_key(struct crypto_ec_key *key)
@@ -3687,8 +3755,28 @@ struct wpabuf * crypto_ec_key_get_subject_public_key(struct crypto_ec_key *key)
 	EVP_PKEY_free(copy);
 
 	return buf;
-#else /* OpenSSL version >= 3.0 */
-#ifdef OPENSSL_IS_BORINGSSL
+#elif defined(OPENSSL_IS_BORINGSSL) && BORINGSSL_API_VERSION >= 45
+	CBB cbb;
+	uint8_t *der = NULL;
+	size_t der_len = 0;
+	struct wpabuf *ret;
+
+	CBB_zero(&cbb);
+	if (!CBB_init(&cbb, 0) ||
+	    !EVP_marshal_public_key_with_ec_point_format(
+		    &cbb, pkey, POINT_CONVERSION_COMPRESSED) ||
+	    !CBB_finish(&cbb, &der, &der_len)) {
+		wpa_printf(MSG_ERROR,
+			   "BoringSSL: Failed to build DER encoded public key: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		CBB_cleanup(&cbb);
+		return NULL;
+	}
+
+	ret = wpabuf_alloc_copy(der, der_len);
+	OPENSSL_free(der);
+	return ret;
+#elif defined(OPENSSL_IS_BORINGSSL)
 	unsigned char *der = NULL;
 	int der_len;
 	const EC_KEY *eckey;
@@ -3749,7 +3837,7 @@ fail:
 	OPENSSL_free(der);
 	BN_CTX_free(ctx);
 	return ret;
-#else /* OPENSSL_IS_BORINGSSL */
+#else /* OpenSSL version >= 3.0 */
 	unsigned char *der = NULL;
 	int der_len;
 	struct wpabuf *buf;
@@ -3773,7 +3861,6 @@ fail:
 	buf = wpabuf_alloc_copy(der, der_len);
 	OPENSSL_free(der);
 	return buf;
-#endif /* OPENSSL_IS_BORINGSSL */
 #endif /* OpenSSL version >= 3.0 */
 }
 
@@ -5737,6 +5824,314 @@ struct wpabuf * hpke_base_open(enum hpke_kem_id kem_id,
 #endif /* OpenSSL < 3.2 */
 
 #endif /* CONFIG_DPP3 */
+
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+
+struct crypto_ml_kem {
+	EVP_PKEY *pkey;
+	const char *alg;
+};
+
+
+static const char * crypto_ml_kem_alg_name(enum crypto_ml_kem_variant variant)
+{
+	switch (variant) {
+	case CRYPTO_ML_KEM_512:
+		return "ML-KEM-512";
+	case CRYPTO_ML_KEM_768:
+		return "ML-KEM-768";
+	case CRYPTO_ML_KEM_1024:
+		return "ML-KEM-1024";
+	}
+	return NULL;
+}
+
+
+struct crypto_ml_kem * crypto_ml_kem_init(enum crypto_ml_kem_variant variant)
+{
+	struct crypto_ml_kem *ml_kem;
+
+	ml_kem = os_zalloc(sizeof(*ml_kem));
+	if (!ml_kem)
+		return NULL;
+
+	ml_kem->alg = crypto_ml_kem_alg_name(variant);
+	if (!ml_kem->alg) {
+		wpa_printf(MSG_DEBUG, "OpenSSL: Unsupported ML-KEM variant: %d",
+			   variant);
+		os_free(ml_kem);
+		return NULL;
+	}
+
+	wpa_printf(MSG_DEBUG, "OpenSSL: ML-KEM initialized with variant: %s",
+		   ml_kem->alg);
+
+	return ml_kem;
+}
+
+
+void crypto_ml_kem_deinit(struct crypto_ml_kem *ml_kem)
+{
+	if (!ml_kem)
+		return;
+
+	wpa_printf(MSG_DEBUG, "OpenSSL: ML-KEM deinitialized");
+
+	EVP_PKEY_free(ml_kem->pkey);
+	os_free(ml_kem);
+}
+
+
+int crypto_ml_kem_keygen(struct crypto_ml_kem *ml_kem)
+{
+	if (!ml_kem)
+		return -1;
+
+	EVP_PKEY_free(ml_kem->pkey);
+	ml_kem->pkey = NULL;
+
+	ml_kem->pkey = EVP_PKEY_Q_keygen(NULL, NULL, ml_kem->alg);
+	if (!ml_kem->pkey) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: ML-KEM keygen failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		return -1;
+	}
+
+	return 0;
+}
+
+
+struct wpabuf * crypto_ml_kem_get_pubkey(struct crypto_ml_kem *ml_kem)
+{
+	struct wpabuf *buf;
+	size_t pub_len;
+
+	if (!ml_kem || !ml_kem->pkey)
+		return NULL;
+
+	if (EVP_PKEY_get_octet_string_param(ml_kem->pkey,
+					    OSSL_PKEY_PARAM_PUB_KEY,
+					    NULL, 0,
+					    &pub_len) != 1)
+		return NULL;
+
+	buf = wpabuf_alloc(pub_len);
+	if (!buf)
+		return NULL;
+
+	if (EVP_PKEY_get_octet_string_param(ml_kem->pkey,
+					    OSSL_PKEY_PARAM_PUB_KEY,
+					    wpabuf_put(buf, pub_len),
+					    pub_len,
+					    &pub_len) != 1) {
+		wpabuf_free(buf);
+		return NULL;
+	}
+
+	return buf;
+}
+
+
+int crypto_ml_kem_encapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *peer_pub, size_t peer_pub_len,
+			      struct wpabuf **ciphertext,
+			      struct wpabuf **secret)
+{
+	EVP_PKEY_CTX *ctx = NULL;
+	EVP_PKEY *peer_key = NULL;
+	OSSL_PARAM params[2];
+	size_t ct_len, ss_len;
+	int ret = -1;
+
+	if (!ml_kem || !peer_pub || !peer_pub_len || !ciphertext || !secret)
+		return -1;
+
+	wpa_printf(MSG_DEBUG,
+		   "OpenSSL: ML-KEM encapsulation started for peer public key of length %zu",
+		   peer_pub_len);
+
+	/* First, generate a KEY object from the peer's public key */
+	params[0] = OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY,
+						      (void *) peer_pub,
+						      peer_pub_len);
+	params[1] = OSSL_PARAM_construct_end();
+
+	peer_key = EVP_PKEY_new();
+	if (!peer_key)
+		goto fail;
+
+	ctx = EVP_PKEY_CTX_new_from_name(NULL, ml_kem->alg, NULL);
+	if (!ctx)
+		goto fail;
+
+	if (EVP_PKEY_fromdata_init(ctx) != 1 ||
+	    EVP_PKEY_fromdata(ctx, &peer_key, EVP_PKEY_PUBLIC_KEY,
+			      params) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: ML-KEM fromdata failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		goto fail;
+	}
+
+	EVP_PKEY_CTX_free(ctx);
+
+	/* Perform the encapsulation */
+	ctx = EVP_PKEY_CTX_new_from_pkey(NULL, peer_key, NULL);
+	if (!ctx)
+		goto fail;
+
+	if (EVP_PKEY_encapsulate_init(ctx, NULL) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_encapsulate_init() failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		goto fail;
+	}
+
+	/* Before the encapsulation, determine output sizes */
+	if (EVP_PKEY_encapsulate(ctx, NULL, &ct_len, NULL, &ss_len) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_encapsulate() size query failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		goto fail;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "OpenSSL: ML-KEM encapsulation output sizes: ciphertext=%zu secret=%zu",
+		   ct_len, ss_len);
+
+	*ciphertext = wpabuf_alloc(ct_len);
+	*secret = wpabuf_alloc(ss_len);
+	if (!*ciphertext || !*secret)
+		goto fail;
+
+	if (EVP_PKEY_encapsulate(ctx, wpabuf_put(*ciphertext, ct_len), &ct_len,
+				 wpabuf_put(*secret, ss_len), &ss_len) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_encapsulate() failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		goto fail;
+	}
+
+	ret = 0;
+fail:
+	if (ret) {
+		wpabuf_free(*ciphertext);
+		*ciphertext = NULL;
+		wpabuf_clear_free(*secret);
+		*secret = NULL;
+	}
+	EVP_PKEY_free(peer_key);
+	EVP_PKEY_CTX_free(ctx);
+	return ret;
+}
+
+
+int crypto_ml_kem_decapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *ciphertext, size_t ciphertext_len,
+			      struct wpabuf **secret)
+{
+	EVP_PKEY_CTX *ctx;
+	size_t ss_len;
+
+	if (!ml_kem || !ml_kem->pkey)
+		return -1;
+
+	wpa_printf(MSG_DEBUG,
+		   "OpenSSL: ML-KEM decapsulation started for ciphertext of length %zu",
+		   ciphertext_len);
+
+	ctx = EVP_PKEY_CTX_new_from_pkey(NULL, ml_kem->pkey, NULL);
+	if (!ctx)
+		return -1;
+
+	if (EVP_PKEY_decapsulate_init(ctx, NULL) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_decapsulate_init failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		EVP_PKEY_CTX_free(ctx);
+		return -1;
+	}
+
+	/* Determine shared secret size */
+	if (EVP_PKEY_decapsulate(ctx, NULL, &ss_len, ciphertext,
+				 ciphertext_len) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_decapsulate() size query failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		EVP_PKEY_CTX_free(ctx);
+		return -1;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "OpenSSL: ML-KEM decapsulation output size: secret=%zu",
+		   ss_len);
+
+	*secret = wpabuf_alloc(ss_len);
+	if (!*secret) {
+		EVP_PKEY_CTX_free(ctx);
+		return -1;
+	}
+
+	if (EVP_PKEY_decapsulate(ctx, wpabuf_put(*secret, ss_len), &ss_len,
+				 ciphertext, ciphertext_len) != 1) {
+		wpa_printf(MSG_ERROR,
+			   "OpenSSL: EVP_PKEY_decapsulate() failed: %s",
+			   ERR_error_string(ERR_get_error(), NULL));
+		wpabuf_clear_free(*secret);
+		*secret = NULL;
+		EVP_PKEY_CTX_free(ctx);
+		return -1;
+	}
+
+	EVP_PKEY_CTX_free(ctx);
+	return 0;
+}
+
+#else /* OPENSSL_VERSION_NUMBER >= 0x30500000L */
+
+struct crypto_ml_kem * crypto_ml_kem_init(enum crypto_ml_kem_variant variant)
+{
+	wpa_printf(MSG_ERROR, "OpenSSL: ML-KEM requires OpenSSL >= 3.5");
+	return NULL;
+}
+
+
+void crypto_ml_kem_deinit(struct crypto_ml_kem *ml_kem)
+{
+}
+
+
+int crypto_ml_kem_keygen(struct crypto_ml_kem *ml_kem)
+{
+	return -1;
+}
+
+
+struct wpabuf * crypto_ml_kem_get_pubkey(struct crypto_ml_kem *ml_kem)
+{
+	return NULL;
+}
+
+
+int crypto_ml_kem_encapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *peer_pub, size_t peer_pub_len,
+			      struct wpabuf **ciphertext,
+			      struct wpabuf **secret)
+{
+	return -1;
+}
+
+
+int crypto_ml_kem_decapsulate(struct crypto_ml_kem *ml_kem,
+			      const u8 *ciphertext, size_t ciphertext_len,
+			      struct wpabuf **secret)
+{
+	return -1;
+}
+
+#endif /* OpenSSL >= 3.5 */
 
 
 void crypto_unload(void)

@@ -29,10 +29,11 @@ from wpasupplicant import WpaSupplicant
 from test_ap_psk import check_mib, find_wpas_process, read_process_memory, verify_not_present, get_key_locations, set_test_assoc_ie
 
 try:
-    import OpenSSL
-    openssl_imported = True
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    cryptography_imported = True
 except ImportError:
-    openssl_imported = False
+    cryptography_imported = False
 
 def check_hlr_auc_gw_support():
     if not os.path.exists("/tmp/hlr_auc_gw.sock"):
@@ -449,7 +450,7 @@ def test_ap_wpa2_eap_sim_sql_fallback_to_pseudonym(dev, apdev, params):
 def run_ap_wpa2_eap_sim_sql_fallback_to_pseudonym(dev, apdev, params,
                                                   eap_sim_id):
     check_hlr_auc_gw_support()
-    db = os.path.join(params['logdir'], "hostapd.db")
+    db = params['prefix'] + '-sqlite3.db'
     params = int_eap_server_params()
     params['eap_sim_db'] = 'unix:/tmp/hlr_auc_gw.sock db=' + db
     params['eap_sim_aka_fast_reauth_limit'] = '0'
@@ -460,6 +461,10 @@ def run_ap_wpa2_eap_sim_sql_fallback_to_pseudonym(dev, apdev, params,
 
     logger.info("SIM fallback from fast re-auth to full auth with pseudonym")
     eap_reauth(dev[0], "SIM")
+
+    st = os.stat(db)
+    if st.st_mode & 0o777 != 0o600:
+        raise Exception("Unexpected SQLite DB file permissions: %o" % st.st_mode)
 
 def test_ap_wpa2_eap_sim_config(dev, apdev):
     """EAP-SIM configuration options"""
@@ -1325,7 +1330,7 @@ def test_ap_wpa2_eap_aka_sql_fallback_to_pseudonym(dev, apdev, params):
 def run_ap_wpa2_eap_aka_sql_fallback_to_pseudonym(dev, apdev, params,
                                                   eap_sim_id):
     check_hlr_auc_gw_support()
-    db = os.path.join(params['logdir'], "hostapd.db")
+    db = params['prefix'] + '-sqlite3.db'
     params = int_eap_server_params()
     params['eap_sim_db'] = 'unix:/tmp/hlr_auc_gw.sock db=' + db
     params['eap_sim_aka_fast_reauth_limit'] = '0'
@@ -1336,6 +1341,10 @@ def run_ap_wpa2_eap_aka_sql_fallback_to_pseudonym(dev, apdev, params,
 
     logger.info("AKA fallback from fast re-auth to full auth with pseudonym")
     eap_reauth(dev[0], "AKA")
+
+    st = os.stat(db)
+    if st.st_mode & 0o777 != 0o600:
+        raise Exception("Unexpected SQLite DB file permissions: %o" % st.st_mode)
 
 def test_ap_wpa2_eap_aka_id_0(dev, apdev):
     """WPA2-Enterprise connection using EAP-AKA (no pseudonym or reauth)"""
@@ -2447,6 +2456,50 @@ def test_ap_wpa2_eap_peap_crypto_binding(dev, apdev):
                 ca_cert="auth_serv/ca.pem",
                 phase1="peapver=0 crypto_binding=0",
                 phase2="auth=MSCHAPV2")
+
+def test_ap_wpa2_eap_peap_crypto_binding_config(dev, apdev):
+    """PEAP cryptobinding policy configuration on the server"""
+    check_eap_capa(dev[0], "MSCHAPV2")
+
+    tests = [(0, 2, True), (1, 2, False), (2, 0, True), (2, 2, False)]
+    for server_policy, peer_policy, expect_failure in tests:
+        params = int_eap_server_params()
+        params["eap_peap_crypto_binding"] = str(server_policy)
+        hapd = hostapd.add_ap(apdev[0], params)
+        phase1 = f"peapver=0 crypto_binding={peer_policy}"
+        if server_policy == 2 and peer_policy == 0:
+            # This supplicant does not return cryptobinding. The server
+            # rejects the exchange with an outer EAP-Failure; wpa_supplicant
+            # reports that as a disconnection rather than EAP-FAILURE.
+            dev[0].connect("test-wpa2-eap",
+                           key_mgmt="WPA-EAP WPA-EAP-SHA256 WPA-EAP-SHA384",
+                           eap="PEAP", identity="user", password="password",
+                           ca_cert="auth_serv/ca.pem", phase1=phase1,
+                           phase2="auth=MSCHAPV2", wait_connect=False,
+                           scan_freq="2412", ieee80211w="1")
+            ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED"], timeout=16)
+            if ev is None:
+                raise Exception("Association and EAP start timed out")
+            ev = dev[0].wait_event(["CTRL-EVENT-EAP-METHOD",
+                                    "CTRL-EVENT-EAP-FAILURE"], timeout=10)
+            if ev is None or "PEAP" not in ev:
+                raise Exception("PEAP method selection timed out")
+            ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
+                                    "CTRL-EVENT-DISCONNECTED"], timeout=10)
+            if ev is None or "CTRL-EVENT-CONNECTED" in ev:
+                raise Exception("Required server cryptobinding was not enforced")
+            if "reason=23" not in ev:
+                raise Exception("Unexpected disconnect after required cryptobinding rejection: " + ev)
+        else:
+            eap_connect(dev[0], hapd, "PEAP", "user", password="password",
+                        ca_cert="auth_serv/ca.pem", phase1=phase1,
+                        phase2="auth=MSCHAPV2",
+                        expect_failure=expect_failure,
+                        local_error_report=expect_failure)
+        dev[0].request("REMOVE_NETWORK all")
+        if not expect_failure:
+            dev[0].wait_disconnected()
+        dev[0].dump_monitor()
 
 def test_ap_wpa2_eap_peap_crypto_binding_server_oom(dev, apdev):
     """WPA2-Enterprise connection using EAP-PEAPv0/EAP-MSCHAPv2 and crypto binding with server OOM"""
@@ -3874,6 +3927,8 @@ def test_ap_wpa2_eap_fast_pac_file(dev, apdev, params):
                     pac_file=pac_file2)
     finally:
         try:
+            with open(pac_file, "r") as f:
+                logger.info("pac_file:\n" + f.read())
             os.remove(pac_file)
         except:
             pass
@@ -6345,7 +6400,7 @@ def test_ap_wpa2_eap_peap_13(dev, apdev):
     id = eap_connect(dev[0], hapd, "PEAP", "user",
                      anonymous_identity="peap", password="password",
                      ca_cert="auth_serv/ca.pem",
-                     phase1="tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1 tls_disable_tlsv1_3=0",
+                     phase1="tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1 tls_disable_tlsv1_3=0 peapver=0 crypto_binding=2",
                      phase2="auth=MSCHAPV2")
     ver = dev[0].get_status_field("eap_tls_version")
     if ver != "TLSv1.3":
@@ -6535,12 +6590,24 @@ def test_eap_ttls_pap_session_resumption_force_phase2(dev, apdev):
     """EAP-TTLS/PAP session resumption while forcing Phase 2 authentication"""
     run_eap_ttls_pap_session_resumption(dev, apdev, True)
 
-def run_eap_ttls_pap_session_resumption(dev, apdev, phase2_auth):
+def test_eap_ttls_pap_session_resumption_13(dev, apdev):
+    """EAP-TTLS/PAP session resumption with TLSv1.3"""
+    run_eap_ttls_pap_session_resumption(dev, apdev, False, True)
+
+def test_eap_ttls_pap_session_resumption_force_phase2_13(dev, apdev):
+    """EAP-TTLS/PAP session resumption while forcing Phase 2 authentication with TLSv1.3"""
+    run_eap_ttls_pap_session_resumption(dev, apdev, True, True)
+
+def run_eap_ttls_pap_session_resumption(dev, apdev, phase2_auth, tls13=False):
     params = int_eap_server_params()
     params['tls_session_lifetime'] = '60'
+    if tls13:
+        params['tls_flags'] = '[ENABLE-TLSv1.3]'
     hapd = hostapd.add_ap(apdev[0], params)
     check_tls_session_resumption_capa(dev[0], hapd)
     phase1 = "phase2_auth=2" if phase2_auth else ""
+    if tls13:
+        phase1 += " tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1 tls_disable_tlsv1_3=0"
     eap_connect(dev[0], hapd, "TTLS", "pap user",
                 anonymous_identity="ttls", password="password",
                 ca_cert="auth_serv/ca.pem", eap_workaround='0',
@@ -6561,6 +6628,32 @@ def run_eap_ttls_pap_session_resumption(dev, apdev, phase2_auth):
     if not phase2_auth and not reused:
         raise Exception("Session resumption not used on the second connection")
     hwsim_utils.test_connectivity(dev[0], hapd)
+
+def test_eap_ttls_pap_session_resumption_13_fail(dev, apdev):
+    """EAP-TTLS/PAP session resumption with TLSv1.3 and failure in first auth"""
+    params = int_eap_server_params()
+    params['tls_session_lifetime'] = '60'
+    params['tls_flags'] = '[ENABLE-TLSv1.3]'
+    hapd = hostapd.add_ap(apdev[0], params)
+    check_tls_session_resumption_capa(dev[0], hapd)
+    phase1 = "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1 tls_disable_tlsv1_3=0 resume_on_fail=1"
+    dev[0].connect("test-wpa2-eap",
+                   key_mgmt="WPA-EAP WPA-EAP-SHA256 WPA-EAP-SHA384",
+                   eap="TTLS", identity="pap user",
+                   wait_connect=False, scan_freq="2412", ieee80211w="1",
+                   anonymous_identity="ttls", password="wrong",
+                   ca_cert="auth_serv/ca.pem", eap_workaround='0',
+                   phase1=phase1, phase2="auth=PAP")
+    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"], timeout=10)
+    dev[0].request("DISCONNECT")
+    if ev is None:
+        raise Exception("EAP-Failure not reported")
+    time.sleep(10)
+    dev[0].request("RECONNECT")
+    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"], timeout=10)
+    if ev is None:
+        raise Exception("EAP-Failure not reported on resumption attempt")
+    dev[0].request("DISCONNECT")
 
 def test_eap_ttls_chap_session_resumption(dev, apdev):
     """EAP-TTLS/CHAP session resumption"""
@@ -7372,8 +7465,8 @@ def test_eap_fast_ext_cert_check(dev, apdev):
 
 def run_ext_cert_check(dev, apdev, net_id):
     check_ext_cert_check_support(dev[0])
-    if not openssl_imported:
-        raise HwsimSkip("OpenSSL python method not available")
+    if not cryptography_imported:
+        raise HwsimSkip("cryptography python module not available")
 
     params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
     hapd = hostapd.add_ap(apdev[0], params)
@@ -7407,14 +7500,17 @@ def run_ext_cert_check(dev, apdev, net_id):
     if 1 not in certs:
         raise Exception("Server certificate issuer not received")
 
-    cert = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_ASN1,
-                                           certs[0])
-    cn = cert.get_subject().commonName
+    def cert_cn(der):
+        cert = x509.load_der_x509_certificate(der)
+        cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if not cn:
+            raise Exception("No CN in certificate")
+        return cn[0].value
+
+    cn = cert_cn(certs[0])
     logger.info("Server certificate CN=" + cn)
 
-    issuer = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_ASN1,
-                                             certs[1])
-    icn = issuer.get_subject().commonName
+    icn = cert_cn(certs[1])
     logger.info("Issuer certificate CN=" + icn)
 
     if cn != "server.w1.fi":
@@ -7939,4 +8035,20 @@ def test_ap_wpa2_eap_timeout(dev, apdev):
 
     # Verify that connection can still be established
     dev[0].request("RECONNECT")
+    dev[0].wait_connected()
+
+def test_ap_wpa2_eap_ttls_pap_logoff(dev, apdev):
+    """WPA2-Enterprise EAP-TTLS/PAP and EAPOL-Logoff behavior"""
+    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
+    hapd = hostapd.add_ap(apdev[0], params)
+    id = eap_connect(dev[0], hapd, "TTLS", "pap user",
+                     anonymous_identity="ttls", password="password",
+                     ca_cert="auth_serv/ca.pem", phase2="auth=PAP")
+    dev[0].request("LOGOFF")
+    dev[0].request("DISCONNECT")
+    dev[0].request("LOGON")
+    dev[0].wait_disconnected()
+    dev[0].request("PMKSA_FLUSH")
+    time.sleep(0.1)
+    dev[0].select_network(id)
     dev[0].wait_connected()

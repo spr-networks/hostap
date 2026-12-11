@@ -76,7 +76,7 @@ int hostapd_build_ap_extra_ies(struct hostapd_data *hapd,
 			       struct wpabuf **assocresp_ret)
 {
 	struct wpabuf *beacon = NULL, *proberesp = NULL, *assocresp = NULL;
-	u8 buf[208], *pos;
+	u8 buf[208], *pos, *end = &buf[0] + sizeof(buf);
 #ifdef CONFIG_P2P
 	u8 rsn_override[3 * (2 + 255)];
 	size_t len;
@@ -101,7 +101,7 @@ int hostapd_build_ap_extra_ies(struct hostapd_data *hapd,
 		goto fail;
 
 	pos = buf;
-	pos = hostapd_eid_ext_capab(hapd, pos, false);
+	pos = hostapd_eid_ext_capab(hapd, pos, end - pos, false);
 	if (add_buf_data(&assocresp, buf, pos - buf) < 0)
 		goto fail;
 	pos = hostapd_eid_interworking(hapd, pos);
@@ -701,7 +701,7 @@ int hostapd_set_freq(struct hostapd_data *hapd, enum hostapd_hw_mode mode,
 		.vht.caps = cmode ? cmode->vht_capab : 0,
 		.he.cap = cmode ? &cmode->he_capab[IEEE80211_MODE_AP] : NULL,
 		.eht.cap = cmode ? &cmode->eht_capab[IEEE80211_MODE_AP] : NULL,
-		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd),
+		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd, false),
 	};
 
 	if (hostapd_set_freq_params(&data, &info))
@@ -837,10 +837,27 @@ int hostapd_driver_scan(struct hostapd_data *hapd,
 
 			h_hapd = h_iface->bss[0];
 
-			if (hostapd_is_ml_partner(hapd, h_hapd) &&
-			    h_hapd->iface->state == HAPD_IFACE_ACS) {
+			if (!hostapd_is_ml_partner(hapd, h_hapd) ||
+			    h_hapd->iface->state != HAPD_IFACE_ACS)
+				continue;
+
+			/* The partner has a scan in flight: wait for it. */
+			if (h_hapd->iface->scan_cb) {
 				wpa_printf(MSG_INFO,
 					   "ACS in progress in a partner link - try to scan later");
+				return -EBUSY;
+			}
+
+			/*
+			 * Both links are still waiting to start their ACS scan:
+			 * let the on with the lower link ID go first so the
+			 * scans serialise instead of deferring to each other
+			 * forever.
+			 */
+			if (h_hapd->mld_link_id < hapd->mld_link_id) {
+				wpa_printf(MSG_INFO,
+					   "Partner link %d starts ACS first - try to scan later",
+					   h_hapd->mld_link_id);
 				return -EBUSY;
 			}
 		}
@@ -1138,7 +1155,7 @@ int hostapd_start_dfs_cac(struct hostapd_iface *iface,
 		.vht.caps = cmode ? cmode->vht_capab : 0,
 		.he.cap = cmode ? &cmode->he_capab[IEEE80211_MODE_AP] : NULL,
 		.eht.cap = cmode ? &cmode->eht_capab[IEEE80211_MODE_AP] : NULL,
-		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd),
+		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd, false),
 	};
 
 	if (!hapd->driver || !hapd->driver->start_dfs_cac || !cmode)

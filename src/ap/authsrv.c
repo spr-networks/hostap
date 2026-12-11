@@ -314,6 +314,7 @@ static struct eap_config * authsrv_eap_config(struct hostapd_data *hapd)
 	cfg->eap_sim_db_priv = hapd->eap_sim_db_priv;
 	cfg->tls_session_lifetime = hapd->conf->tls_session_lifetime;
 	cfg->tls_flags = hapd->conf->tls_flags;
+	cfg->peap_crypto_binding = hapd->conf->eap_peap_crypto_binding;
 	cfg->max_auth_rounds = hapd->conf->max_auth_rounds;
 	cfg->max_auth_rounds_short = hapd->conf->max_auth_rounds_short;
 	if (hapd->conf->pac_opaque_encr_key)
@@ -432,11 +433,13 @@ int authsrv_init(struct hostapd_data *hapd)
 		params.dh_file = hapd->conf->dh_file;
 		params.openssl_ciphers = hapd->conf->openssl_ciphers;
 		params.openssl_ecdh_curves = hapd->conf->openssl_ecdh_curves;
+		params.openssl_sigalgs = hapd->conf->openssl_sigalgs;
 		params.ocsp_stapling_response =
 			hapd->conf->ocsp_stapling_response;
 		params.ocsp_stapling_response_multi =
 			hapd->conf->ocsp_stapling_response_multi;
 		params.check_cert_subject = hapd->conf->check_cert_subject;
+		params.flags = hapd->conf->tls_flags;
 
 		if (tls_global_set_params(hapd->ssl_ctx, &params)) {
 			wpa_printf(MSG_ERROR, "Failed to set TLS parameters");
@@ -495,8 +498,11 @@ int authsrv_init(struct hostapd_data *hapd)
 
 #ifdef RADIUS_SERVER
 	if (hapd->conf->radius_server_clients &&
-	    hostapd_setup_radius_srv(hapd))
+	    hostapd_setup_radius_srv(hapd)) {
+		authsrv_deinit(hapd);
 		return -1;
+	    }
+
 #endif /* RADIUS_SERVER */
 
 	return 0;

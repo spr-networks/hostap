@@ -9,6 +9,11 @@
 #include "includes.h"
 #include "common.h"
 #include "nan_i.h"
+#include "nan_cm.h"
+
+
+static struct nan_ndp * nan_ndp_find_ndp(struct nan_peer *peer,
+					 u8 ndp_id, const u8 *init_ndi);
 
 
 static const char * nan_ndp_state_str(enum nan_ndp_state state)
@@ -118,6 +123,32 @@ int nan_ndp_setup_req(struct nan_data *nan, struct nan_peer *peer,
 		return -1;
 	}
 
+	/* The ND-TK rekey setup reuses the identity of the established NDP */
+	if (params->nd_tk_rekey) {
+		struct nan_ndp *ndp;
+
+		ndp = nan_ndp_find_ndp(peer, params->ndp_id.id,
+				       params->ndp_id.init_ndi);
+		if (!ndp || !ndp->initiator) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NDP: No established NDP %u to rekey",
+				   params->ndp_id.id);
+			os_free(peer->ndp_setup.ndp);
+			peer->ndp_setup.ndp = NULL;
+			return -1;
+		}
+		os_memcpy(peer->ndp_setup.ndp->resp_ndi, ndp->resp_ndi,
+			  ETH_ALEN);
+		peer->ndp_setup.ndp->nd_tk_rekey = true;
+	}
+
+	peer->ndp_setup.ndp->publish_inst_id = params->u.req.publish_inst_id;
+	os_memcpy(peer->ndp_setup.ndp->service_id, params->u.req.service_id,
+		  NAN_SERVICE_ID_LEN);
+
+	peer->ndp_setup.force_legacy_ndp = params->force_legacy_ndp;
+	peer->ndp_setup.ndpe_requested =
+		!params->force_legacy_ndp && nan_is_ndpe_supported(nan, peer);
 	peer->ndp_setup.dialog_token = nan_get_next_dialog_token(nan);
 	peer->ndp_setup.publish_inst_id = params->u.req.publish_inst_id;
 	os_memcpy(peer->ndp_setup.service_id, params->u.req.service_id,
@@ -134,7 +165,7 @@ int nan_ndp_setup_req(struct nan_data *nan, struct nan_peer *peer,
 		return ret;
 	}
 
-	nan_sec_reset(nan, &peer->ndp_setup.sec);
+	nan_sec_reset(&peer->ndp_setup.sec);
 
 	if (params->sec.csid) {
 		peer->ndp_setup.sec.i_csid = params->sec.csid;
@@ -174,9 +205,9 @@ int nan_ndp_setup_req(struct nan_data *nan, struct nan_peer *peer,
  * @params: NDP setup parameters
  * Returns: 0 on success, negative on failure
  *
- * The response status can be either ACCEPTED or REJECTED. The internal logic of
- * the NDP state machine adjusts its own state according to the response status
- * and its internal state.
+ * The response status can be ACCEPTED, REJECTED, or CONTINUED. The internal
+ * logic of the NDP state machine adjusts its own state according to the
+ * response status and its internal state.
  */
 int nan_ndp_setup_resp(struct nan_data *nan, struct nan_peer *peer,
 		       struct nan_ndp_params *params)
@@ -199,7 +230,8 @@ int nan_ndp_setup_resp(struct nan_data *nan, struct nan_peer *peer,
 	}
 
 	if (params->u.resp.status != NAN_NDP_STATUS_ACCEPTED &&
-	    params->u.resp.status != NAN_NDP_STATUS_REJECTED) {
+	    params->u.resp.status != NAN_NDP_STATUS_REJECTED &&
+	    params->u.resp.status != NAN_NDP_STATUS_CONTINUED) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDP: Unexpected response status=%u",
 			params->u.resp.status);
@@ -208,13 +240,16 @@ int nan_ndp_setup_resp(struct nan_data *nan, struct nan_peer *peer,
 
 	peer->ndp_setup.status = params->u.resp.status;
 	peer->ndp_setup.reason = params->u.resp.reason_code;
+	peer->ndp_setup.force_legacy_ndp = params->force_legacy_ndp;
+
+	/* The responder NDI is also needed for a Continued response. */
+	if (!is_zero_ether_addr(params->u.resp.resp_ndi))
+		os_memcpy(peer->ndp_setup.ndp->resp_ndi,
+			  params->u.resp.resp_ndi, ETH_ALEN);
 
 	if (peer->ndp_setup.status == NAN_NDP_STATUS_ACCEPTED) {
 		if (peer->ndp_setup.conf_req)
 			peer->ndp_setup.status = NAN_NDP_STATUS_CONTINUED;
-
-		os_memcpy(peer->ndp_setup.ndp->resp_ndi,
-			  params->u.resp.resp_ndi, ETH_ALEN);
 
 		if (!peer->ndp_setup.sec.present && params->sec.csid) {
 			wpa_printf(MSG_DEBUG,
@@ -342,16 +377,35 @@ static int nan_ndp_attr_handle_tlvs(struct nan_data *nan,
 
 static int nan_ndp_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 				   struct ieee80211_ndp *ndp_attr, u16 ndp_len,
-				   u8 status, bool ndpe)
+				   u8 status, bool ndpe,
+				   const struct nan_attrs *attrs)
 {
 	struct nan_ndp_setup *ndp_setup = &peer->ndp_setup;
 	u16 exp_len = sizeof(struct ieee80211_ndp);
+	struct nan_ndp *rekeyed = NULL;
 	u8 publish_inst_id;
 
 	if (ndp_setup->ndp) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDP: req: While already WIP with peer");
 		return -1;
+	}
+
+	/*
+	 * A request for an established NDP is accepted only as an ND-TK rekey
+	 * that identifies the same NDP in the RKA.
+	 */
+	if (nan_ndp_find_ndp(peer, ndp_attr->ndp_id,
+			     ndp_attr->initiator_ndi)) {
+		rekeyed = nan_cm_ndp_rekey_req(nan, peer, ndp_attr->ndp_id,
+					       ndp_attr->initiator_ndi,
+					       attrs->rka, attrs->rka_len);
+		if (!rekeyed) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NDP: req: NDP %u already established",
+				   ndp_attr->ndp_id);
+			return -1;
+		}
 	}
 
 	if (!(ndp_attr->ndp_ctrl & NAN_NDP_CTRL_PUBLISH_ID_PRESENT)) {
@@ -374,7 +428,26 @@ static int nan_ndp_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDP: req: Invalid publish instance ID=%u",
 			publish_inst_id);
-		return -1;
+		/*
+		 * Allocate rejected NDP setup state for an invalid publish
+		 * instance, copy the dialog token of the request, and use the
+		 * reason NDP_REJECTED. Propagate the status to NDL setup. This
+		 * allows the rjection Response NAF to be transmitted through
+		 * the normal state machine path with the dialog token of the
+		 * request.
+		 */
+		ndp_setup->ndp = nan_ndp_alloc(nan, peer, 0,
+					       ndp_attr->initiator_ndi,
+					       ndp_attr->ndp_id,
+					       NAN_QOS_MIN_SLOTS_NO_PREF,
+					       NAN_QOS_MAX_LATENCY_NO_PREF);
+		if (!ndp_setup->ndp)
+			return -1;
+		nan_ndp_set_state(nan, ndp_setup, NAN_NDP_STATE_REQ_RECV);
+		ndp_setup->dialog_token = ndp_attr->dialog_token;
+		ndp_setup->status = NAN_NDP_STATUS_REJECTED;
+		ndp_setup->reason = NAN_REASON_NDP_REJECTED;
+		return 0;
 	}
 
 	/* Note: The QoS setting should be set in the response. */
@@ -386,7 +459,16 @@ static int nan_ndp_attr_handle_req(struct nan_data *nan, struct nan_peer *peer,
 	if (!ndp_setup->ndp)
 		return -1;
 
-	nan_sec_reset(nan, &peer->ndp_setup.sec);
+	if (rekeyed) {
+		os_memcpy(ndp_setup->ndp->resp_ndi, rekeyed->resp_ndi,
+			  ETH_ALEN);
+		ndp_setup->ndp->nd_tk_rekey = true;
+	}
+	ndp_setup->ndp->publish_inst_id = publish_inst_id;
+	os_memcpy(ndp_setup->ndp->service_id, ndp_setup->service_id,
+		  NAN_SERVICE_ID_LEN);
+
+	nan_sec_reset(&peer->ndp_setup.sec);
 	nan_ndp_set_state(nan, ndp_setup, NAN_NDP_STATE_REQ_RECV);
 
 	ndp_setup->status = NAN_NDP_STATUS_CONTINUED;
@@ -673,8 +755,8 @@ static int nan_ndp_attr_sec_install(struct nan_data *nan, struct nan_peer *peer,
 
 		/* Due to races with the driver, it is possible that the
 		 * install is received before an ACK is indicated. Allow the
-		 * processing of the attribute, and if all parameters are OK,
-		 * fast forward the state machine below.
+		 * processing of the attribute; the state machine is fast
+		 * forwarded once the M4 has been verified.
 		 */
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDP: sec install received before Tx status.");
@@ -696,24 +778,59 @@ static int nan_ndp_attr_sec_install(struct nan_data *nan, struct nan_peer *peer,
 		return -1;
 	}
 
-	if (status != NAN_NDP_STATUS_ACCEPTED) {
+	if (status != NAN_NDP_STATUS_ACCEPTED &&
+	    status != NAN_NDP_STATUS_REJECTED) {
 		wpa_printf(MSG_DEBUG,
-			   "NAN: NDP: sec install: status != ACCEPTED");
+			   "NAN: NDP: sec install: invalid status=%u",
+			   status);
 		return -1;
 	}
 
-	nan_ndp_set_state(nan, &peer->ndp_setup, NAN_NDP_STATE_DONE);
 	return 0;
 }
 
 
+/*
+ * Whether NAFs about an NDP are protected: with the NM-TK of a paired peer, or
+ * with the ND-TK of the NDI pair of the NDP
+ */
+bool nan_ndp_naf_protected(const struct nan_peer *peer,
+			   const struct nan_ndp *ndp)
+{
+	struct nan_peer_sec_info_entry *sec;
+	const u8 *local_ndi, *peer_ndi;
+
+	if (peer->pairing.flags & NAN_PAIRING_FLAG_PAIRED)
+		return true;
+
+	if (ndp->initiator) {
+		local_ndi = ndp->init_ndi;
+		peer_ndi = ndp->resp_ndi;
+	} else {
+		local_ndi = ndp->resp_ndi;
+		peer_ndi = ndp->init_ndi;
+	}
+
+	dl_list_for_each(sec, &peer->info.sec, struct nan_peer_sec_info_entry,
+			 list) {
+		if (ether_addr_equal(sec->local_ndi, local_ndi) &&
+		    ether_addr_equal(sec->peer_ndi, peer_ndi))
+			return true;
+	}
+
+	return false;
+}
+
+
 static int nan_ndp_attr_handle_term(struct nan_data *nan, struct nan_peer *peer,
-				    struct ieee80211_ndp *ndp_attr, u8 status)
+				    struct ieee80211_ndp *ndp_attr, u8 status,
+				    bool protected)
 {
 	struct nan_ndp_setup *ndp_setup = &peer->ndp_setup;
 	struct nan_ndp_id ndp_id;
 	const u8 *local_ndi, *peer_ndi;
 	struct nan_ndp *pndp;
+	bool in_setup;
 
 	wpa_printf(MSG_DEBUG,
 		   "NAN: NDP: Termination peer=" MACSTR " ndp_id=%u, init_ndi="
@@ -721,14 +838,34 @@ static int nan_ndp_attr_handle_term(struct nan_data *nan, struct nan_peer *peer,
 		   MAC2STR(peer->nmi_addr), ndp_attr->ndp_id,
 		   MAC2STR(ndp_attr->initiator_ndi));
 
+	in_setup = ndp_setup->ndp &&
+		ndp_setup->ndp->ndp_id == ndp_attr->ndp_id &&
+		ether_addr_equal(ndp_setup->ndp->init_ndi,
+				 ndp_attr->initiator_ndi);
+
+	/* Otherwise, find the NDP in the list of active NDPs */
+	pndp = in_setup ? ndp_setup->ndp :
+		nan_ndp_find_ndp(peer, ndp_attr->ndp_id,
+				 ndp_attr->initiator_ndi);
+	if (!pndp) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDP: Termination but NDP does not exist");
+		return 1;
+	}
+
+	/* Anyone could have sent an unprotected one */
+	if (!protected && nan_ndp_naf_protected(peer, pndp)) {
+		wpa_printf(MSG_INFO,
+			   "NAN: NDP: Ignore unprotected termination of a protected NDP");
+		return 1;
+	}
+
 	/*
 	 * This should not really happen, but just in case, terminate the
 	 * establishment. Since the NDP establishment is not yet done, the NDP
 	 * is not added to the list of NDPs, so just reject the establishment.
 	 */
-	if (ndp_setup->ndp && ndp_setup->ndp->ndp_id == ndp_attr->ndp_id &&
-	    ether_addr_equal(ndp_setup->ndp->init_ndi,
-			     ndp_attr->initiator_ndi)) {
+	if (in_setup) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: NDP: Termination while NDP is in progress");
 
@@ -736,15 +873,6 @@ static int nan_ndp_attr_handle_term(struct nan_data *nan, struct nan_peer *peer,
 		ndp_setup->status = NAN_NDP_STATUS_REJECTED;
 		ndp_setup->reason = NAN_REASON_UNSPECIFIED_REASON;
 		return 0;
-	}
-
-	/* Find the NDP in the list of active NDPs */
-	pndp = nan_ndp_find_ndp(peer, ndp_attr->ndp_id,
-				ndp_attr->initiator_ndi);
-	if (!pndp) {
-		wpa_printf(MSG_DEBUG,
-			   "NAN: NDP: Termination but NDP does not exist");
-		return 1;
 	}
 
 	wpa_printf(MSG_DEBUG, "NAN: NDP: Terminating");
@@ -779,6 +907,23 @@ static int nan_ndp_attr_handle_term(struct nan_data *nan, struct nan_peer *peer,
 }
 
 
+/*
+ * An NDL counter Confirm carries no NDP/NDPE attribute. It follows a Continued
+ * response to a request without NDP Confirm Required and without security.
+ */
+static bool nan_ndp_is_ndl_counter_confirm(const struct nan_peer *peer,
+					   const struct nan_msg *msg)
+{
+	const struct nan_ndp_setup *ndp_setup = &peer->ndp_setup;
+
+	return msg->oui_subtype == NAN_SUBTYPE_DATA_PATH_CONFIRM &&
+		ndp_setup->ndp &&
+		ndp_setup->state == NAN_NDP_STATE_RES_SENT &&
+		ndp_setup->status == NAN_NDP_STATUS_CONTINUED &&
+		!ndp_setup->conf_req && !ndp_setup->sec.present;
+}
+
+
 /**
  * nan_ndp_handle_ndp_attr - Handle NDP attribute and update local state
  * @nan: NAN module context from nan_init()
@@ -796,14 +941,44 @@ int nan_ndp_handle_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 	bool ndpe_supported;
 	u8 type, status;
 	int ret;
+	bool protected;
 
-	if (!msg || !peer || (!msg->attrs.ndp && !msg->attrs.ndpe))
+	if (!msg || !peer)
 		return -1;
+
+	/* The caller processes the NDL attribute of an NDL counter Confirm */
+	if (!msg->attrs.ndp && !msg->attrs.ndpe) {
+		if (!nan_ndp_is_ndl_counter_confirm(peer, msg))
+			return -1;
+		nan_ndp_set_state(nan, &peer->ndp_setup, NAN_NDP_STATE_DONE);
+		return 0;
+	}
 
 	ndpe_supported = nan_is_ndpe_supported(nan, peer);
 	wpa_printf(MSG_DEBUG,
 		   "NAN: NDP: Handle NDP attribute. ndpe_supported=%u",
 		   ndpe_supported);
+
+	/*
+	 * The response format must match the request: NDPE only for an NDPE
+	 * request and NDP only for a legacy request. The response may arrive
+	 * before the request TX status is processed.
+	 */
+	if (msg->oui_subtype == NAN_SUBTYPE_DATA_PATH_RESPONSE &&
+	    (peer->ndp_setup.state == NAN_NDP_STATE_REQ_SENT ||
+	     peer->ndp_setup.state == NAN_NDP_STATE_START)) {
+		bool received_ndpe = msg->attrs.ndpe && msg->attrs.ndpe_len;
+		bool received_ndp = msg->attrs.ndp && msg->attrs.ndp_len;
+
+		if ((peer->ndp_setup.ndpe_requested &&
+		     (!received_ndpe || received_ndp)) ||
+		    (!peer->ndp_setup.ndpe_requested &&
+		     (!received_ndp || received_ndpe))) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NDP: Request/response attribute format mismatch");
+			return -1;
+		}
+	}
 
 	/*
 	 * The NDP attribute and the NDPE attribute are very similar in
@@ -844,7 +1019,7 @@ int nan_ndp_handle_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 	case NAN_NDP_TYPE_REQUEST:
 		ret = nan_ndp_attr_handle_req(nan, peer, ndp_attr,
 					      ndp_attr_len, status,
-					      ndpe_supported);
+					      ndpe_supported, &msg->attrs);
 		break;
 	case NAN_NDP_TYPE_RESPONSE:
 		ret = nan_ndp_attr_handle_res(nan, peer, ndp_attr,
@@ -858,7 +1033,10 @@ int nan_ndp_handle_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 		ret = nan_ndp_attr_sec_install(nan, peer, ndp_attr, status);
 		break;
 	case NAN_NDP_TYPE_TERMINATE:
-		return nan_ndp_attr_handle_term(nan, peer, ndp_attr, status);
+		protected = le_to_host16(msg->mgmt->frame_control) &
+			WLAN_FC_PROTECTED;
+		return nan_ndp_attr_handle_term(nan, peer, ndp_attr, status,
+						protected);
 	default:
 		return -1;
 	}
@@ -871,6 +1049,16 @@ int nan_ndp_handle_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 	ret = nan_sec_rx(nan, peer, msg);
 	if (ret)
 		return ret;
+
+	if (type == NAN_NDP_TYPE_SECURITY_INSTALL) {
+		if (status == NAN_NDP_STATUS_REJECTED) {
+			peer->ndp_setup.status = NAN_NDP_STATUS_REJECTED;
+			peer->ndp_setup.reason = ndp_attr->reason_code;
+		} else {
+			peer->ndp_setup.status = NAN_NDP_STATUS_ACCEPTED;
+		}
+		nan_ndp_set_state(nan, &peer->ndp_setup, NAN_NDP_STATE_DONE);
+	}
 
 	/* Processing of confirm is successful, so to the overall status is
 	 * success. */
@@ -900,8 +1088,9 @@ int nan_ndp_add_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 	if (!peer || !peer->ndp_setup.ndp)
 		return -1;
 
-	ndpe_supported = nan_is_ndpe_supported(nan, peer);
 	ndp_setup = &peer->ndp_setup;
+	ndpe_supported = !ndp_setup->force_legacy_ndp &&
+		nan_is_ndpe_supported(nan, peer);
 
 	switch (ndp_setup->state) {
 	case NAN_NDP_STATE_START:
@@ -974,6 +1163,13 @@ int nan_ndp_add_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 	if (ndp_ctrl & NAN_NDP_CTRL_RESPONDER_NDI_PRESENT)
 		wpabuf_put_data(buf, ndp_setup->ndp->resp_ndi, ETH_ALEN);
 
+	if (ndpe_supported && ndp_setup->local_interface_id_valid) {
+		wpabuf_put_u8(buf, NAN_NDPE_TLV_IPV6_LINK_LOCAL);
+		wpabuf_put_le16(buf, NAN_NDPE_TLV_IPV6_LINK_LOCAL_LEN);
+		wpabuf_put_data(buf, ndp_setup->local_interface_id,
+				NAN_NDPE_TLV_IPV6_LINK_LOCAL_LEN);
+	}
+
 	if (add_srv_info) {
 		if (!ndpe_supported) {
 			wpabuf_put_data(buf, ndp_setup->ssi,
@@ -993,14 +1189,17 @@ int nan_ndp_add_ndp_attr(struct nan_data *nan, struct nan_peer *peer,
 		}
 	}
 
-	if (ndpe_supported && ndp_setup->local_interface_id_valid) {
-		wpabuf_put_u8(buf, NAN_NDPE_TLV_IPV6_LINK_LOCAL);
-		wpabuf_put_le16(buf, NAN_NDPE_TLV_IPV6_LINK_LOCAL_LEN);
-		wpabuf_put_data(buf, ndp_setup->local_interface_id,
-				NAN_NDPE_TLV_IPV6_LINK_LOCAL_LEN);
-	}
-
 	WPA_PUT_LE16(len_ptr, (u8 *) wpabuf_put(buf, 0) - len_ptr - 2);
+
+	/* The NDP Request and Response of an ND-TK rekey carry an RKA */
+	if (ndp_setup->ndp->nd_tk_rekey &&
+	    (type == NAN_NDP_TYPE_REQUEST || type == NAN_NDP_TYPE_RESPONSE))
+		return nan_cm_build_rka(buf, type == NAN_NDP_TYPE_REQUEST ?
+					NAN_RKA_CTRL_ND_TK_REKEY :
+					NAN_RKA_CTRL_ND_TK_REKEY_RESP,
+					ndp_setup->ndp->init_ndi,
+					ndp_setup->ndp->resp_ndi,
+					ndp_setup->ndp->ndp_id);
 	return 0;
 }
 

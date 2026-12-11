@@ -83,27 +83,43 @@ static bool
 wpas_pr_edca_is_valid_op_class(u32 bw_bitmap, u32 preamble_bitmap,
 			       const struct oper_class_map *op_class_map)
 {
+	bool is_24ghz, is_5ghz;
+
 	if (!op_class_map)
 		return false;
 
+	/* VHT is only valid on 5 GHz. HT is valid on 2.4 and 5 GHz. */
+	is_24ghz = op_class_map->mode == HOSTAPD_MODE_IEEE80211G;
+	is_5ghz = op_class_map->mode == HOSTAPD_MODE_IEEE80211A &&
+		!is_6ghz_op_class(op_class_map->op_class);
+
 	switch (op_class_map->bw) {
 	case BW20:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_20)) &&
+		/* EDCA has VHT20, but no HT20 format-and-bandwidth value. */
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_20)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW40PLUS:
 	case BW40MINUS:
 	case BW40:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_40)) &&
+		if (!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_40)))
+			return false;
+		if (is_24ghz)
+			return !!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_HT));
+		return is_5ghz &&
 			!!(preamble_bitmap & (BIT(WPA_PR_PREAMBLE_VHT) |
 					      BIT(WPA_PR_PREAMBLE_HT)));
 	case BW80:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW80P80:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80P80)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80P80)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW160:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_160)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_160)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	default:
 		return false;
@@ -223,8 +239,46 @@ static int wpas_pr_op_class_to_chan_params(u8 op_class, u8 op_channel,
 	*center_freq1 = control_freq + half_bw - block_pos * 20;
 	*channel_width = bw;
 
-	wpa_printf(MSG_DEBUG, "PR: op_class=%u ch=%u -> freq=%d cf1=%u bw=%d",
+	wpa_printf(MSG_EXCESSIVE,
+		   "PR: op_class=%u ch=%u -> freq=%d cf1=%u bw=%d",
 		   op_class, op_channel, control_freq, *center_freq1, bw);
+
+	return 0;
+}
+
+
+/*
+ * Return 1 if any 20 MHz subchannel is radar-marked, 0 if none are, or -1
+ * if the operating class/channel geometry cannot be determined.
+ */
+static int wpas_pr_check_channel_radar(struct wpa_supplicant *wpa_s,
+				       u8 op_class, u8 op_channel)
+{
+	u32 center_freq1, center_freq2;
+	u16 channel_width;
+	int first_freq, i;
+
+	if (wpas_pr_op_class_to_chan_params(op_class, op_channel,
+					    &center_freq1, &center_freq2,
+					    &channel_width) < 0)
+		return -1;
+
+	switch (channel_width) {
+	case 20:
+	case 40:
+	case 80:
+	case 160:
+		break;
+	default:
+		return -1;
+	}
+
+	first_freq = (int) center_freq1 - channel_width / 2 + 10;
+	for (i = 0; i < channel_width / 20; i++) {
+		if (ieee80211_is_dfs(first_freq + i * 20, wpa_s->hw.modes,
+				     wpa_s->hw.num_modes))
+			return 1;
+	}
 
 	return 0;
 }
@@ -262,8 +316,9 @@ wpas_pr_setup_edca_channels(struct wpa_supplicant *wpa_s,
 				ch = 149;
 
 			res = verify_channel(mode, o->op_class, ch, o->bw);
-
-			if (res == ALLOWED) {
+			if (res == ALLOWED &&
+			    wpas_pr_check_channel_radar(wpa_s, o->op_class,
+							ch) == 0) {
 				if (!op) {
 					if (cla == PR_MAX_OP_CLASSES)
 						continue;
@@ -323,8 +378,9 @@ wpas_pr_setup_ntb_channels(struct wpa_supplicant *wpa_s,
 				ch = 149;
 
 			res = verify_channel(mode, o->op_class, ch, o->bw);
-
-			if (res == ALLOWED) {
+			if (res == ALLOWED &&
+			    wpas_pr_check_channel_radar(wpa_s, o->op_class,
+							ch) == 0) {
 				if (!op) {
 					if (cla == PR_MAX_OP_CLASSES)
 						continue;
@@ -457,6 +513,7 @@ static int wpas_pr_trigger_ranging(struct wpa_supplicant *wpa_s,
 
 	/* Populate ranging params */
 	params->ranging_op_class = op_class;
+	params->freq = freq;
 	params->channel_width = channel_width;
 	params->format_bw = format_bw;
 	params->center_freq1 = center_freq1;
@@ -535,11 +592,26 @@ static void wpas_pr_ranging_params(void *ctx, const u8 *dev_addr,
 				   u8 self_format_bw, u8 peer_format_bw)
 {
 	struct wpa_supplicant *wpa_s = ctx;
+	const struct oper_class_map *op;
 	int bw, format_bw, freq;
 
 	bw = op_class_to_bandwidth(op_class);
-	format_bw = self_format_bw < peer_format_bw ?
-		self_format_bw : peer_format_bw;
+	op = get_oper_class(NULL, op_class);
+
+	/*
+	 * The operating class/channel list does not carry a preamble per entry.
+	 * For 2.4 GHz EDCA, the only supported format is HT40; both peers
+	 * advertised the channel only if their HT40 ranging capability allowed
+	 * it.
+	 */
+	if ((protocol_type & PR_EDCA_BASED_RANGING) && op &&
+	    op->mode == HOSTAPD_MODE_IEEE80211G &&
+	    (op->bw == BW40PLUS || op->bw == BW40MINUS))
+		format_bw = EDCA_FORMAT_AND_BW_HT40;
+	else
+		format_bw = self_format_bw < peer_format_bw ?
+			self_format_bw : peer_format_bw;
+
 	freq = ieee80211_chan_to_freq(NULL, op_class, op_channel);
 
 	wpas_notify_pr_ranging_params(wpa_s, dev_addr, peer_addr, ranging_role,
@@ -956,6 +1028,11 @@ void wpas_pr_measurement_result(struct wpa_supplicant *wpa_s,
 			   (unsigned long long) result->cookie);
 		return;
 	}
+
+	/* The driver does not report the ranging frequency; use the negotiated
+	 * one from the ranging request. */
+	if (pr && pr->pr_pasn_params && pr->pr_pasn_params->freq > 0)
+		result->ftm.ranging_freq = pr->pr_pasn_params->freq;
 
 	/* Forward result to upper layer - includes failures and final */
 	if (result->ftm.has_data || result->ftm.fail)

@@ -45,14 +45,15 @@ int os_get_reltime(struct os_reltime *t);
 
 /* Helpers for handling struct os_time */
 
-static inline int os_time_before(struct os_time *a, struct os_time *b)
+static inline int os_time_before(const struct os_time *a,
+				 const struct os_time *b)
 {
 	return (a->sec < b->sec) ||
 	       (a->sec == b->sec && a->usec < b->usec);
 }
 
 
-static inline void os_time_sub(struct os_time *a, struct os_time *b,
+static inline void os_time_sub(const struct os_time *a, const struct os_time *b,
 			       struct os_time *res)
 {
 	res->sec = a->sec - b->sec;
@@ -66,15 +67,16 @@ static inline void os_time_sub(struct os_time *a, struct os_time *b,
 
 /* Helpers for handling struct os_reltime */
 
-static inline int os_reltime_before(struct os_reltime *a,
-				    struct os_reltime *b)
+static inline int os_reltime_before(const struct os_reltime *a,
+				    const struct os_reltime *b)
 {
 	return (a->sec < b->sec) ||
 	       (a->sec == b->sec && a->usec < b->usec);
 }
 
 
-static inline void os_reltime_sub(struct os_reltime *a, struct os_reltime *b,
+static inline void os_reltime_sub(const struct os_reltime *a,
+				  const struct os_reltime *b,
 				  struct os_reltime *res)
 {
 	res->sec = a->sec - b->sec;
@@ -86,7 +88,7 @@ static inline void os_reltime_sub(struct os_reltime *a, struct os_reltime *b,
 }
 
 
-static inline void os_reltime_age(struct os_reltime *start,
+static inline void os_reltime_age(const struct os_reltime *start,
 				  struct os_reltime *age)
 {
 	struct os_reltime now;
@@ -96,8 +98,8 @@ static inline void os_reltime_age(struct os_reltime *start,
 }
 
 
-static inline int os_reltime_expired(struct os_reltime *now,
-				     struct os_reltime *ts,
+static inline int os_reltime_expired(const struct os_reltime *now,
+				     const struct os_reltime *ts,
 				     os_time_t timeout_secs)
 {
 	struct os_reltime age;
@@ -122,13 +124,13 @@ static inline void os_reltime_add_ms(struct os_reltime *ts, int ms)
 }
 
 
-static inline int os_reltime_in_ms(struct os_reltime *ts)
+static inline int os_reltime_in_ms(const struct os_reltime *ts)
 {
 	return ts->sec * 1000 + ts->usec / 1000;
 }
 
 
-static inline int os_reltime_initialized(struct os_reltime *t)
+static inline int os_reltime_initialized(const struct os_reltime *t)
 {
 	return t->sec != 0 || t->usec != 0;
 }
@@ -580,6 +582,45 @@ static inline int os_snprintf_error(size_t size, int res)
 {
 	return res < 0 || (unsigned int) res >= size;
 }
+
+
+/**
+ * os_ffs - Find the position of the first (least significant) set bit
+ * @val: Value to check
+ * Returns: Position of the first set bit (counting from 1), or 0 if val
+ * does not have any bits set
+ *
+ * This is a portable replacement for the ffs() function which, unlike
+ * ffs(), is always available regardless of the C library/compiler in use
+ * and the requested feature test macros (glibc/picolibc based libraries
+ * hide ffs() unless _DEFAULT_SOURCE, _XOPEN_SOURCE >= 700, or similar is
+ * defined in addition to any strict _POSIX_C_SOURCE request).
+ */
+#ifdef _MSC_VER
+#include <intrin.h>
+static inline int os_ffs(unsigned int val)
+{
+	unsigned long index;
+
+	if (!val)
+		return 0;
+	_BitScanForward(&index, val);
+	return (int) index + 1;
+}
+#elif defined(__GNUC__) || defined(__clang__)
+#define os_ffs(val) __builtin_ffs(val)
+#else
+static inline int os_ffs(unsigned int val)
+{
+	int i;
+
+	if (!val)
+		return 0;
+	for (i = 1; !(val & 1); i++, val >>= 1)
+		;
+	return i;
+}
+#endif
 
 
 static inline void * os_realloc_array(void *ptr, size_t nmemb, size_t size)

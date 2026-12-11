@@ -323,7 +323,8 @@ static int ieee802_11_parse_extension(const u8 *pos, size_t elen,
 		elems->assoc_delay_info = pos;
 		break;
 	case WLAN_EID_EXT_FILS_REQ_PARAMS:
-		if (elen < 3)
+		/* Parameter Control Bitmap and Max Channel Time fields */
+		if (elen < 2)
 			break;
 		elems->fils_req_params = pos;
 		elems->fils_req_params_len = elen;
@@ -483,6 +484,40 @@ static int ieee802_11_parse_extension(const u8 *pos, size_t elen,
 }
 
 
+static int ieee802_11_parse_ext_len_elem(const struct ext_len_element *elem,
+					 struct ieee802_11_elems *elems,
+					 int show_errors)
+{
+	u16 id, info_len;
+	const u8 *pos;
+
+	id = le_to_host16(elem->ext_id);
+	info_len = le_to_host16(elem->datalen);
+	pos = elem->data;
+
+	switch (id) {
+	case WLAN_EID_EXT_LEN_PQC_PARAMETER:
+		/* The elements contains at least the Security Profile Number
+		 * and Content Presence fields. */
+		if (info_len < 2)
+			break;
+
+		elems->pqc_parameter = pos;
+		elems->pqc_parameter_len = info_len;
+		break;
+	default:
+		if (show_errors) {
+			wpa_printf(MSG_MSGDUMP,
+				   "IEEE 802.11 element parsing ignored unknown extended length element (id=%u elen=%u)",
+				   id, info_len);
+		}
+		return -1;
+	}
+
+	return 0;
+}
+
+
 static ParseRes __ieee802_11_parse_elems(const u8 *start, size_t len,
 					 struct ieee802_11_elems *elems,
 					 int show_errors)
@@ -494,15 +529,26 @@ static ParseRes __ieee802_11_parse_elems(const u8 *start, size_t len,
 		return ParseOK;
 
 	for_each_element(elem, start, len) {
-		u8 id = elem->id, elen = elem->datalen;
-		const u8 *pos = elem->data;
+		u8 id = elem->id, elen;
+		const u8 *pos;
 		size_t *total_len = NULL;
 
 		if (id == WLAN_EID_FRAGMENT && elems->num_frag_elems > 0) {
 			elems->num_frag_elems--;
 			continue;
 		}
+
 		elems->num_frag_elems = 0;
+		if (id == WLAN_EID_EXT_LENGTH) {
+			if (ieee802_11_parse_ext_len_elem(
+				    (const struct ext_len_element *) elem,
+				    elems, show_errors))
+				unknown++;
+			continue;
+		}
+
+		elen = elem->datalen;
+		pos = elem->data;
 
 		switch (id) {
 		case WLAN_EID_SSID:
@@ -550,6 +596,8 @@ static ParseRes __ieee802_11_parse_elems(const u8 *start, size_t len,
 							     elems,
 							     show_errors))
 				unknown++;
+			else if (elems->nan_ie == pos)
+				total_len = &elems->nan_len;
 			break;
 		case WLAN_EID_RSN:
 			elems->rsn_ie = pos;
@@ -1427,7 +1475,7 @@ int hostapd_config_wmm_ac(struct hostapd_wmm_ac_params wmm_ac_params[],
 static int hostapd_config_read_int10(const char *value)
 {
 	int i, d;
-	char *pos;
+	const char *pos;
 
 	i = atoi(value);
 	pos = os_strchr(value, '.');
@@ -3177,7 +3225,8 @@ int ieee802_11_parse_candidate_list(const char *pos, u8 *nei_rep,
 	while (pos) {
 		u8 *nei_start;
 		long int val;
-		char *endptr, *tmp;
+		char *endptr;
+		const char *tmp;
 
 		pos = os_strstr(pos, " neighbor=");
 		if (!pos)
@@ -3720,7 +3769,8 @@ const u8 * get_basic_mle_eml_capa(const u8 *buf, size_t len)
 	size_t common_info_limit;
 	u8 common_info_len;
 
-	if (len < MULTI_LINK_CONTROL_LEN)
+	/* The Common Info Length field follows the Multi-Link Control field */
+	if (len < MULTI_LINK_CONTROL_LEN + 1)
 		return NULL;
 
 	ctrl = le_to_host16(ml->ml_control);
@@ -3765,7 +3815,8 @@ int get_basic_mle_link_id(const u8 *buf, size_t len)
 	u8 common_info_len;
 	u8 link_id;
 
-	if (len < MULTI_LINK_CONTROL_LEN)
+	/* The Common Info Length field follows the Multi-Link Control field */
+	if (len < MULTI_LINK_CONTROL_LEN + 1)
 		return -1;
 
 	ctrl = le_to_host16(ml->ml_control);
@@ -3923,6 +3974,7 @@ get_supported_channel_width(struct ieee802_11_elems *elems, int freq)
 	struct ieee80211_eht_capabilities *ehtcaps;
 
 	supported_width.is_40_supported = false;
+	supported_width.is_80_supported = false;
 	supported_width.is_160_supported = false;
 	supported_width.is_80p80_supported = false;
 	supported_width.is_320_supported = false;
@@ -3943,6 +3995,8 @@ get_supported_channel_width(struct ieee802_11_elems *elems, int freq)
 		u32 vht_capabilities_info =
 			le_to_host32(vhtcaps->vht_capabilities_info);
 
+		if (!is_24ghz_freq(freq))
+			supported_width.is_80_supported = true;
 		if (vht_capabilities_info & VHT_CAP_SUPP_CHAN_WIDTH_160MHZ)
 			supported_width.is_160_supported = true;
 		if (vht_capabilities_info &
@@ -3967,6 +4021,7 @@ get_supported_channel_width(struct ieee802_11_elems *elems, int freq)
 		} else if (channel_width_set &
 			   HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G) {
 			supported_width.is_40_supported = true;
+			supported_width.is_80_supported = true;
 		}
 
 		if (channel_width_set &
@@ -4178,24 +4233,34 @@ enum chan_width get_sta_operation_chan_width(
 	enum chan_width ap_operation_chan_width,
 	struct supported_chan_width sta_supported_chan_width)
 {
-	if (ap_operation_chan_width == CHAN_WIDTH_320 &&
-	    sta_supported_chan_width.is_320_supported)
-		return CHAN_WIDTH_320;
-
-	if (ap_operation_chan_width == CHAN_WIDTH_160 ||
-	    ap_operation_chan_width == CHAN_WIDTH_320)
-		return sta_supported_chan_width.is_160_supported ?
-			CHAN_WIDTH_160 : CHAN_WIDTH_80;
-
-	if (ap_operation_chan_width == CHAN_WIDTH_80P80)
-		return sta_supported_chan_width.is_80p80_supported ?
-			CHAN_WIDTH_80P80 : CHAN_WIDTH_80;
-
-	if (ap_operation_chan_width == CHAN_WIDTH_40)
-		return sta_supported_chan_width.is_40_supported ?
-			CHAN_WIDTH_40 : CHAN_WIDTH_20;
-
-	return ap_operation_chan_width;
+	switch (ap_operation_chan_width) {
+	case CHAN_WIDTH_320:
+		if (sta_supported_chan_width.is_320_supported)
+			return CHAN_WIDTH_320;
+		/* fall through */
+	case CHAN_WIDTH_160:
+		if (sta_supported_chan_width.is_160_supported)
+			return CHAN_WIDTH_160;
+		/* fall through */
+	case CHAN_WIDTH_80:
+		if (sta_supported_chan_width.is_80_supported)
+			return CHAN_WIDTH_80;
+		/* fall through */
+	case CHAN_WIDTH_40:
+		if (sta_supported_chan_width.is_40_supported)
+			return CHAN_WIDTH_40;
+		return CHAN_WIDTH_20;
+	case CHAN_WIDTH_80P80:
+		if (sta_supported_chan_width.is_80p80_supported)
+			return CHAN_WIDTH_80P80;
+		if (sta_supported_chan_width.is_80_supported)
+			return CHAN_WIDTH_80;
+		if (sta_supported_chan_width.is_40_supported)
+			return CHAN_WIDTH_40;
+		return CHAN_WIDTH_20;
+	default:
+		return ap_operation_chan_width;
+	}
 }
 
 
@@ -4343,4 +4408,117 @@ int ieee80211_get_center_freq(int ctrl_freq, u32 bw)
 	default:
 		return -1;
 	}
+}
+
+
+u8 ieee80211_he_ppet_size(u8 ppe_thres_hdr, const u8 *phy_cap_info)
+{
+	u8 sz = 0, ru;
+
+	if ((phy_cap_info[HE_PHYCAP_PPE_THRESHOLD_PRESENT_IDX] &
+	     HE_PHYCAP_PPE_THRESHOLD_PRESENT) == 0)
+		return 0;
+
+	ru = (ppe_thres_hdr >> HE_PPE_THRES_RU_INDEX_BITMASK_SHIFT) &
+		HE_PPE_THRES_RU_INDEX_BITMASK_MASK;
+	/* Count the number of 1 bits in RU Index Bitmask */
+	while (ru) {
+		if (ru & 0x1)
+			sz++;
+		ru >>= 1;
+	}
+
+	/* fixed header of 3 (NSTS) + 4 (RU Index Bitmask) = 7 bits */
+	/* 6 * (NSTS + 1) bits for bit 1 in RU Index Bitmask */
+	sz *= 1 + (ppe_thres_hdr & HE_PPE_THRES_NSS_MASK);
+	sz = (sz * 6) + 7;
+	/* PPE Pad to count the number of needed full octets */
+	sz = (sz + 7) / 8;
+
+	return sz;
+}
+
+
+u8 ieee80211_he_mcs_set_size(const u8 *phy_cap_info)
+{
+	u8 sz = 4;
+
+	if (phy_cap_info[HE_PHYCAP_CHANNEL_WIDTH_SET_IDX] &
+	    HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)
+		sz += 4;
+	if (phy_cap_info[HE_PHYCAP_CHANNEL_WIDTH_SET_IDX] &
+	    HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G)
+		sz += 4;
+
+	return sz;
+}
+
+
+u16 ieee80211_eht_ppet_size(u16 ppe_thres_hdr, const u8 *phy_cap_info)
+{
+	u8 ru;
+	u16 sz = 0;
+
+	if ((phy_cap_info[EHT_PHYCAP_PPE_THRESHOLD_PRESENT_IDX] &
+	     EHT_PHYCAP_PPE_THRESHOLD_PRESENT) == 0)
+		return 0;
+
+	ru = (ppe_thres_hdr &
+	      EHT_PPE_THRES_RU_INDEX_MASK) >> EHT_PPE_THRES_RU_INDEX_SHIFT;
+	while (ru) {
+		if (ru & 0x1)
+			sz++;
+		ru >>= 1;
+	}
+
+	sz = sz * (1 + ((ppe_thres_hdr & EHT_PPE_THRES_NSS_MASK) >>
+			EHT_PPE_THRES_NSS_SHIFT));
+	sz = (sz * 6) + 9;
+	if (sz % 8)
+		sz += 8;
+	sz /= 8;
+
+	return sz;
+}
+
+
+u8 ieee80211_eht_mcs_set_size(enum hostapd_hw_mode mode, u8 opclass,
+			      const u8 *he_phy_cap, const u8 *eht_phy_cap)
+{
+	u8 sz = EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
+	bool band24, band5, band6;
+	u8 cap_chwidth;
+
+	cap_chwidth = he_phy_cap[HE_PHYCAP_CHANNEL_WIDTH_SET_IDX];
+
+	band24 = mode == HOSTAPD_MODE_IEEE80211B ||
+		mode == HOSTAPD_MODE_IEEE80211G ||
+		mode == NUM_HOSTAPD_MODES;
+	band5 = mode == HOSTAPD_MODE_IEEE80211A ||
+		mode == NUM_HOSTAPD_MODES;
+	band6 = is_6ghz_op_class(opclass);
+
+	if (band24 &&
+	    (cap_chwidth & HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_IN_2G) == 0)
+		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
+
+	if (band5 &&
+	    (cap_chwidth &
+	     (HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
+	      HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
+	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)) == 0)
+		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
+
+	if (band5 &&
+	    (cap_chwidth &
+	     (HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
+	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)))
+	    sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
+
+	if (band6 &&
+	    (eht_phy_cap[EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_IDX] &
+	     EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_MASK))
+		sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
+
+	return sz;
 }

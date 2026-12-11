@@ -45,7 +45,8 @@ int pasn_responder_pmksa_cache_add(struct rsn_pmksa_cache *pmksa,
 				   const u8 *pmkid, int akmp)
 {
 	if (pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0, own_addr,
-				 bssid, 0, NULL, akmp))
+				 bssid, 0, NULL, akmp,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 	return -1;
 }
@@ -278,7 +279,8 @@ static int pasn_wd_handle_sae_confirm(struct pasn_data *pasn,
 #endif /* CONFIG_PMKSA_PRIVACY */
 	pmksa_cache_auth_add(pasn->pmksa, pasn->sae.pmk, pasn->sae.pmk_len,
 			     pasn->sae.pmkid, NULL, 0, pasn->own_addr,
-			     peer_addr, 0, NULL, pasn->sae.akmp);
+			     peer_addr, 0, NULL, pasn->sae.akmp,
+			     RSN_HASH_NOT_SPECIFIED);
 	return 0;
 }
 
@@ -396,7 +398,7 @@ static struct wpabuf * pasn_get_wrapped_data(struct pasn_data *pasn)
 #ifdef CONFIG_ENC_ASSOC
 	case WPA_KEY_MGMT_EPPKE:
 		/* EPPKE without base AKM: no wrapped data per
-		 * IEEE P802.11bi/D4.0, 12.16.9.1 */
+		 * IEEE Std 802.11bi-2026, 12.16.9.1 */
 		return NULL;
 #endif /* CONFIG_ENC_ASSOC */
 	case WPA_KEY_MGMT_SAE:
@@ -587,6 +589,11 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 	size_t frame_len, data_len;
 	int ret;
 	const u8 *pmkid = NULL;
+#ifdef CONFIG_TESTING_OPTIONS
+	bool compressed = !pasn->uncompressed;
+#else /* CONFIG_TESTING_OPTIONS */
+	bool compressed = true;
+#endif /* CONFIG_TESTING_OPTIONS */
 
 	wpa_printf(MSG_DEBUG, "PASN: Building frame 2: status=%u", status);
 
@@ -662,9 +669,10 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 		pasn->wrapped_data_format = WPA_PASN_WRAPPED_DATA_NO;
 
 	/* Get public key */
-	pubkey = crypto_ecdh_get_pubkey(pasn->ecdh, 0);
-	pubkey = wpabuf_zeropad(pubkey,
-				crypto_ecdh_prime_len(pasn->ecdh));
+	pubkey = crypto_ecdh_get_pubkey(pasn->ecdh, !compressed);
+	if (compressed)
+		pubkey = wpabuf_zeropad(pubkey,
+					crypto_ecdh_prime_len(pasn->ecdh));
 	if (!pubkey) {
 		wpa_printf(MSG_DEBUG, "PASN: Failed to get pubkey");
 		goto fail;
@@ -683,7 +691,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 
 	wpa_pasn_add_parameter_ie(buf, pasn->group,
 				  pasn->wrapped_data_format,
-				  pubkey, true, NULL, 0);
+				  pubkey, compressed, NULL, -1);
 
 	wpabuf_free(pubkey);
 	pubkey = NULL;
@@ -811,11 +819,11 @@ pasn_resp_find_pmksa(struct pasn_data *pasn, const struct ieee80211_mgmt *mgmt,
 		     const u8 *pmkid)
 {
 #ifdef CONFIG_PMKSA_PRIVACY
-	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy), a STA can
-	 * randomize its MAC address or MLD MAC address to avoid tracking based
-	 * on the MAC address. With PMKSA caching privacy, PMKSA entries can
-	 * still be found using the latest derived PMKID. In this cases, the MAC
-	 * address matching is not used. */
+	/* Per IEEE Std 802.11bi-2026, 12.16.7 (PMKSA caching privacy), a STA
+	 * can randomize its MAC address or MLD MAC address to avoid tracking
+	 * based on the MAC address. With PMKSA caching privacy, PMKSA entries
+	 * can still be found using the latest derived PMKID. In this cases,
+	 * the MAC address matching is not used. */
 	if (pasn->pmksa_cache_search &&
 	    mgmt->u.auth.auth_alg == WLAN_AUTH_EPPKE &&
 	    pasn->pmksa_caching_privacy &&
@@ -898,7 +906,7 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 	}
 
 #ifdef CONFIG_ENC_ASSOC
-	/* IEEE 802.11bi/D4.0, 12.16.9.1 (Enhanced privacy protection key
+	/* IEEE Std 802.11bi-2026, 12.16.9 (Enhanced privacy protection key
 	 * exchange) allows the use of SAE-EXT/FT-SAE-EXT as the base AKMP.
 	 * When not using mutual authentication, the EPPKE AKMP itself is
 	 * used as the selected AKMP in the RSNE (no base AKM case).
@@ -1068,6 +1076,8 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 		goto send_resp;
 	}
 
+	wpa_hexdump(MSG_DEBUG, "PASN: Peer ECDH public key",
+		    pasn_params.pubkey, pasn_params.pubkey_len);
 	secret = crypto_ecdh_set_peerkey(pasn->ecdh, inc_y,
 					 pasn_params.pubkey + 1,
 					 pasn_params.pubkey_len - 1);
@@ -1076,6 +1086,7 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 		goto send_resp;
 	}
+	wpa_hexdump_buf_key(MSG_DEBUG, "PASN: ECDH shared secret", secret);
 
 	if (!pasn->noauth && (pasn->akmp == WPA_KEY_MGMT_PASN ||
 			      pasn->akmp == WPA_KEY_MGMT_EPPKE) &&

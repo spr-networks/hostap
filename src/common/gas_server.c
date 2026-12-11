@@ -436,9 +436,11 @@ static void gas_server_handle_tx_status(struct gas_server_response *response,
 		return;
 	}
 
-	if (ack && !response->resp && response->comeback_delay) {
+	if (response->comeback_delay && !response->frag_id) {
+		/* No response data was sent, so the peer can ask again */
 		wpa_printf(MSG_DEBUG,
-			   "GAS: Waiting for response - keep pending entry");
+			   "GAS: Waiting for response (ack=%d) - keep pending entry",
+			   ack);
 		return;
 	}
 
@@ -515,6 +517,9 @@ int gas_server_set_resp(struct gas_server *gas, void *resp_ctx,
 	}
 
 	response->resp = resp;
+	eloop_cancel_timeout(gas_server_response_timeout, response, NULL);
+	eloop_register_timeout(GAS_QUERY_TIMEOUT, 0,
+			       gas_server_response_timeout, response, NULL);
 	return 0;
 }
 

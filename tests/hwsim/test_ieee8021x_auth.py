@@ -4,17 +4,38 @@
 # This software may be distributed under the terms of the BSD license.
 # See README for more details.
 
+import binascii
 import logging
+import os
+import struct
 import time
 
 import hostapd
 import hwsim_utils
 from utils import *
+from tshark import run_tshark
 from wpasupplicant import WpaSupplicant
 from hwsim import HWSimRadio
+from tshark import run_tshark
 from test_eht import eht_mld_ap_wpa2_params, eht_mld_enable_ap, eht_verify_status
+from test_eap_pqc import check_mldsa_support
 
 logger = logging.getLogger()
+
+# ML-DSA certificates require TLS v1.3, which is not enabled by default. The
+# shared RADIUS server does not have ML-DSA credentials, so use the integrated
+# EAP server for these tests.
+MLDSA_AP_PARAMS = {"eap_server": "1",
+                   "eap_user_file": "auth_serv/eap_user.conf",
+                   "ca_cert": "auth_serv/mldsa-ca.pem",
+                   "server_cert": "auth_serv/mldsa-server.pem",
+                   "private_key": "auth_serv/mldsa-server.key",
+                   "tls_flags": "[ENABLE-TLSv1.3]"}
+
+MLDSA_STA_CERTS = {"ca_cert": "auth_serv/mldsa-ca.pem",
+                   "client_cert": "auth_serv/mldsa-user.pem",
+                   "private_key": "auth_serv/mldsa-user.key",
+                   "phase1": "tls_disable_tlsv1_3=0"}
 
 def check_hlr_auc_gw_support():
     if not os.path.exists("/tmp/hlr_auc_gw.sock"):
@@ -58,6 +79,55 @@ def test_ieee8021x_auth_alg_eap_tls(dev, apdev):
     if str(auth_alg) != "8":
         raise Exception("Expected IEEE 802.1X auth (8), got: " + str(auth_alg))
     hwsim_utils.test_connectivity(dev[0], hapd)
+
+def test_ieee8021x_auth_alg_eap_tls_sec_prof_sta_ap_no_sec_prof(dev, apdev, params):
+    """IEEE 802.1X auth frames with security profiles enabled only on STA"""
+    ssid = "test-ieee8021x-auth-sta-sec-prof"
+
+    capfile = os.path.join(params['logdir'], "hwsim0.pcapng")
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = "WPA-EAP-SHA256"
+    params["ieee80211w"] = "2"
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    try:
+        dev[0].set("security_profiles", "1")
+    except:
+        raise HwsimSkip("Security profiles not supported")
+
+    try:
+        dev[0].connect(ssid,
+                       key_mgmt="WPA-EAP-SHA256",
+                       ieee80211w="2",
+                       eap="TLS",
+                       identity="tls user",
+                       ca_cert="auth_serv/ca.pem",
+                       client_cert="auth_serv/user.pem",
+                       private_key="auth_serv/user.key",
+                       scan_freq="2412",
+                       eap_over_auth_frame="1")
+
+        hapd.wait_sta()
+        sta = hapd.get_sta(dev[0].own_addr())
+        if sta["AKMSuiteSelector"] != '00-0f-ac-5':
+            raise Exception("Incorrect AKMSuiteSelector value: " +
+                            sta["AKMSuiteSelector"])
+        if sta.get("auth_alg") != "8":
+            raise Exception("Expected IEEE 802.1X auth (8), got: " +
+                            str(sta.get("auth_alg")))
+        hwsim_utils.test_connectivity(dev[0], hapd)
+    finally:
+        dev[0].set("security_profiles", "0")
+
+    # Verify that the STA included a Security Profile element in the
+    # Authentication frames even though the AP does not support it
+    filt = "wlan.fc.type_subtype == 0x000b && wlan.sa == %s && " \
+           "frame contains ff:04:a2:00:00:00" % dev[0].own_addr()
+    out = run_tshark(capfile, filt, ["wlan.sa"])
+    if out is None or dev[0].own_addr() not in out:
+        raise Exception("Security Profile element not included in Authentication frame")
 
 def test_ieee8021x_auth_alg_eap_ttls_mschapv2(dev, apdev):
     """IEEE 802.1X authentication using Authentication frames with EAP-TTLS/MSCHAPv2"""
@@ -683,6 +753,172 @@ def test_ieee8021x_auth_mlo_single_link(dev, apdev):
                           valid_links=1, active_links=1)
         hwsim_utils.test_connectivity(wpas, hapd0)
 
+def check_auth_comeback_result(params, known_sta):
+    out = run_tshark(os.path.join(params['logdir'], "hwsim0.pcapng"),
+                     "wlan.fc.type_subtype == 0x000b && wlan.fixed.status_code == 0x00a9",
+                     display=['frame.number'])
+
+    if not known_sta and not out.splitlines():
+        raise Exception("Authentication frame with statusCode AUTH_REFUSED_TEMPORARILY not found")
+
+    if known_sta and out.splitlines():
+        raise Exception("Unexpected AUTH_REFUSED_TEMPORARILY with known STA identification")
+
+def check_auth_comeback_cleanup(hapds):
+    for hapd in hapds:
+        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=20)
+        if ev:
+            return
+
+    raise Exception("Expected old association cleanup after SA Query timeout")
+
+def run_reassoc_change_sta_link_addr(dev, apdev, params, known_sta=False):
+    """Authentication comeback on reassociation with a different STA link address"""
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+
+        passphrase = '1234567890'
+        ssid = "test-eppke-authentication"
+        ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                           key_mgmt="WPA-EAP-SHA256", mfp="2",
+                                           pwe='1', beacon_prot=1)
+        ap_params.update(hostapd.radius_params())
+        ap_params["ieee8021x"] = "1"
+        ap_params['rsn_pairwise'] = "CCMP GCMP-256"
+        ap_params['assoc_frame_encryption'] = '1'
+        ap_params['pmksa_caching_privacy'] = '1'
+        ap_params["eap_using_authentication_frames"] = "1"
+        if known_sta:
+            ap_params['known_sta_identification'] = '1'
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, ap_params)
+
+
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP-SHA256",
+                     ieee80211w="2",  # PMF required for MLO
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412",
+		     eap_over_auth_frame="1")
+
+        wpas.request("REASSOCIATE")
+
+        check_auth_comeback_result(params, known_sta)
+        check_auth_comeback_cleanup([hapd0])
+
+        wpas.wait_connected(timeout=10)
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=1, active_links=1)
+
+def test_ieee8021x_auth_reassoc_change_sta_link_addr(dev, apdev, params):
+    """Authentication comeback on reassociation with a different STA link address"""
+    run_reassoc_change_sta_link_addr(dev, apdev, params)
+
+def test_ieee8021x_auth_reassoc_change_sta_link_addr_known_sta(dev, apdev,
+                                                               params):
+    """Single link reassociation with Known STA Identification"""
+    run_reassoc_change_sta_link_addr(dev, apdev, params, known_sta=True)
+
+# Initial:
+#    AP MLD-0 <-> STA Link Addr=L1, STA MLD Addr=M1
+
+# Roam:
+#    AP MLD-1 <-> STA Link Addr=L2, STA MLD Addr=M1
+#
+def run_slo_roam_across_different_ap_mlds(dev, apdev, params,
+                                          ieee8021x_auth_on_initial=True,
+                                          ieee8021x_auth_on_reassociate=True):
+    with HWSimRadio(use_mlo=True) as (hapd0_radio, hapd0_iface), \
+        HWSimRadio(use_mlo=True) as (hapd1_radio, hapd1_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+
+        # Start the first AP MLD
+        ssid = "mld_ap_one_link"
+        passphrase = 'qwertyuiop'
+        ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                           key_mgmt="WPA-EAP-SHA256", mfp="2",
+                                           pwe='1', beacon_prot=1)
+        ap_params.update(hostapd.radius_params())
+        ap_params["ieee8021x"] = "1"
+        ap_params['rsn_pairwise'] = "CCMP GCMP-256"
+        if ieee8021x_auth_on_initial is True:
+            ap_params['assoc_frame_encryption'] = '1'
+            ap_params['pmksa_caching_privacy'] = '1'
+            ap_params["eap_using_authentication_frames"] = "1"
+        ap_params['known_sta_identification'] = '1'
+
+        hapd0 = eht_mld_enable_ap(hapd0_iface, 0, ap_params)
+
+        id = wpas.connect(ssid,
+                          key_mgmt="WPA-EAP-SHA256",
+                          ieee80211w="2",  # PMF required for MLO
+                          eap="TLS",
+                          identity="tls user",
+                          ca_cert="auth_serv/ca.pem",
+                          client_cert="auth_serv/user.pem",
+                          private_key="auth_serv/user.key",
+                          scan_freq="2412",
+		          eap_over_auth_frame="1")
+
+        # Start the second AP MLD
+        ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                           key_mgmt="WPA-EAP-SHA256",
+                                           mfp="2", pwe='1', beacon_prot=1)
+        ap_params["channel"] = '6'
+        ap_params.update(hostapd.radius_params())
+        ap_params["ieee8021x"] = "1"
+        ap_params['rsn_pairwise'] = "CCMP GCMP-256"
+        if ieee8021x_auth_on_reassociate is True:
+            ap_params['assoc_frame_encryption'] = '1'
+            ap_params['pmksa_caching_privacy'] = '1'
+            ap_params["eap_using_authentication_frames"] = "1"
+        ap_params['known_sta_identification'] = '1'
+
+        hapd1 = eht_mld_enable_ap(hapd1_iface, 0, ap_params)
+
+        wpas.set_network(id, 'scan_freq', '2412 2437')
+        wpas.set_network(id, 'bssid_ignore', hapd0.own_addr())
+        wpas.request("REASSOCIATE")
+
+        if ieee8021x_auth_on_reassociate is True:
+            out = run_tshark(os.path.join(params['logdir'], "hwsim0.pcapng"),
+                             "wlan.fc.type_subtype == 0x000b && wlan.fixed.status_code == 0x00a9",
+                             display=['frame.number'])
+            if not out.splitlines():
+                raise Exception("Authentication frame with statusCode AUTH_REFUSED_TEMPORARILY not found")
+
+            ev = hapd0.wait_event(["AP-STA-DISCONNECTED"], timeout=20)
+            if ev is None:
+                raise Exception("Expected old Association cleanup post SA Query timeout")
+
+        wpas.wait_connected(timeout=10)
+        eht_verify_status(wpas, hapd1, 2437, 20, is_ht=True, mld=True,
+                          valid_links=1, active_links=1)
+
+def test_ieee8021x_auth_roam_across_different_ap_mlds(dev, apdev, params):
+    """Authentication comeback while roaming between AP MLDs"""
+    run_slo_roam_across_different_ap_mlds(dev, apdev, params)
+
+def test_ieee8021x_auth_non_11bi_to_11bi(dev, apdev, params):
+    """Roam from non-11bi to 11bi connection"""
+    run_slo_roam_across_different_ap_mlds(dev, apdev, params,
+                                          ieee8021x_auth_on_initial=False)
+
+def test_ieee8021x_auth_11bi_to_non_11bi(dev, apdev, params):
+    """Roam from 11bi to non-11bi connection"""
+    run_slo_roam_across_different_ap_mlds(dev, apdev, params,
+                                          ieee8021x_auth_on_reassociate=False)
+
 def test_ieee8021x_auth_mlo_two_links(dev, apdev):
     """IEEE 802.1X Authentication frames: MLO two-link EAP-TLS"""
     ssid = "test-ieee8021x-auth-mlo-2l"
@@ -734,6 +970,64 @@ def test_ieee8021x_auth_mlo_two_links(dev, apdev):
         eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
                           valid_links=3, active_links=3)
         hwsim_utils.test_connectivity(wpas, hapd0)
+
+def run_reassoc_two_link_change_sta_link_addr(dev, apdev, params,
+                                              known_sta=False):
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+
+        passphrase = '1234567890'
+        ssid = "test-eppke-authentication"
+        ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                           key_mgmt="WPA-EAP-SHA256", mfp="2",
+                                           pwe='1', beacon_prot=1)
+        ap_params.update(hostapd.radius_params())
+        ap_params["ieee8021x"] = "1"
+        ap_params['rsn_pairwise'] = "CCMP GCMP-256"
+        ap_params['assoc_frame_encryption'] = '1'
+        ap_params['pmksa_caching_privacy'] = '1'
+        if known_sta:
+            ap_params['known_sta_identification'] = '1'
+        ap_params['eap_using_authentication_frames'] = '1'
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, ap_params)
+
+        ap_params['channel'] = '6'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, ap_params)
+
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP-SHA256",
+                     ieee80211w="2",  # PMF required for MLO
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412 2437",
+                     eap_over_auth_frame="1")
+
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+        wpas.request("REASSOCIATE")
+
+        check_auth_comeback_result(params, known_sta)
+        check_auth_comeback_cleanup([hapd0, hapd1])
+
+        wpas.wait_connected(timeout=10)
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+
+def test_ieee8021x_auth_2link_reassoc_change_sta_link_addr(dev, apdev, params):
+    """Two-link reassociation with STA link address change"""
+    run_reassoc_two_link_change_sta_link_addr(dev, apdev, params)
+
+def test_ieee8021x_auth_2link_reassoc_change_sta_link_addr_known_sta(dev, apdev,
+                                                                     params):
+    """Two-link reassociation with Known STA Identification"""
+    run_reassoc_two_link_change_sta_link_addr(dev, apdev, params,
+                                              known_sta=True)
 
 def test_ieee8021x_auth_mlo_three_links(dev, apdev):
     """IEEE 802.1X Authentication frames: MLO three-link EAP-TLS"""
@@ -845,6 +1139,292 @@ def test_ieee8021x_auth_mlo_connect_disconnect_reconnect(dev, apdev):
                     pass
             hwsim_utils.test_connectivity(wpas, hapd0)
 
+def test_ieee8021x_auth_mlo_pqc(dev, apdev):
+    """IEEE 802.1X Authentication frames: MLO with a PQC AKM"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-mlo-pqc"
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="")
+        params.update(hostapd.radius_params())
+        params["ieee8021x"] = "1"
+        params["rsn_pairwise"] = "GCMP-256"
+        params["group_cipher"] = "GCMP-256"
+        # Only BIP-GMAC-256 is accepted once a security profile is selected.
+        params["group_mgmt_cipher"] = "BIP-GMAC-256"
+        params["security_profiles"] = "18"
+        params["eap_using_authentication_frames"] = "1"
+        params["assoc_frame_encryption"] = "1"
+        params["pmksa_caching_privacy"] = "1"
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        wpas.set("security_profiles", "1")
+
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP",
+                     ieee80211w="2",
+                     pairwise="GCMP-256",
+                     group="GCMP-256",
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412",
+                     pmksa_privacy="1",
+                     eap_over_auth_frame="1",
+                     security_profiles="18")
+
+        hapd0.wait_sta()
+
+        sta = hapd0.get_sta(wpas.own_addr())
+        if sta["AKMSuiteSelector"] != '00-0f-ac-31':
+            raise Exception("Incorrect AKMSuiteSelector: " +
+                            sta["AKMSuiteSelector"])
+
+        val = wpas.get_status_field("security_profile")
+        if val != "18":
+            raise Exception("Unexpected security_profile: " + str(val))
+
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=1, active_links=1)
+
+        # The PTK is derived over the Authentication frame transcript, so a
+        # transcript mismatch only shows up as a data path failure here.
+        hwsim_utils.test_connectivity(wpas, hapd0)
+
+        # Exercise the EAPOL-Key integrity and key wrap algorithms, which for
+        # the PQC AKMs are AKM defined rather than derived from the cipher.
+        if "OK" not in hapd0.request("REKEY_GTK"):
+            raise Exception("REKEY_GTK failed")
+        ev = wpas.wait_event(["RSN: Group rekeying completed"], timeout=5)
+        if ev is None:
+            raise Exception("GTK rekey timed out")
+
+        hwsim_utils.test_connectivity(wpas, hapd0)
+
+def test_ieee8021x_auth_mlo_pqc_two_links(dev, apdev):
+    """IEEE 802.1X Authentication frames: MLO two links with a PQC AKM"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-mlo-pqc-2l"
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="")
+        params.update(hostapd.radius_params())
+        params["ieee8021x"] = "1"
+        params["rsn_pairwise"] = "GCMP-256"
+        params["group_cipher"] = "GCMP-256"
+        # Only BIP-GMAC-256 is accepted once a security profile is selected.
+        params["group_mgmt_cipher"] = "BIP-GMAC-256"
+        params["security_profiles"] = "18"
+        params["eap_using_authentication_frames"] = "1"
+        params["assoc_frame_encryption"] = "1"
+        params["pmksa_caching_privacy"] = "1"
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+        params['channel'] = '6'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        wpas.set("security_profiles", "1")
+
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP",
+                     ieee80211w="2",
+                     pairwise="GCMP-256",
+                     group="GCMP-256",
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412 2437",
+                     pmksa_privacy="1",
+                     eap_over_auth_frame="1",
+                     security_profiles="18")
+
+        for hapd in (hapd0, hapd1):
+            try:
+                hapd.wait_sta()
+            except Exception:
+                pass
+
+        sta = hapd0.get_sta(wpas.own_addr())
+        if sta["AKMSuiteSelector"] != '00-0f-ac-31':
+            raise Exception("Incorrect AKMSuiteSelector: " +
+                            sta["AKMSuiteSelector"])
+
+        val = wpas.get_status_field("security_profile")
+        if val != "18":
+            raise Exception("Unexpected security_profile: " + str(val))
+
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+
+        # The per-link GTKs are delivered in the encrypted (Re)Association
+        # Response frame, so a wrong MLO GTK offset shows up only as a broadcast
+        # failure on the affected link.
+        for hapd in (hapd0, hapd1):
+            hwsim_utils.test_connectivity(wpas, hapd)
+
+        # Exercise the EAPOL-Key integrity and key wrap algorithms, which for
+        # the PQC AKMs are AKM defined rather than derived from the cipher.
+        if "OK" not in hapd0.request("REKEY_GTK"):
+            raise Exception("REKEY_GTK failed")
+        ev = wpas.wait_event(["RSN: Group rekeying completed"], timeout=5)
+        if ev is None:
+            raise Exception("GTK rekey timed out")
+
+        for hapd in (hapd0, hapd1):
+            hwsim_utils.test_connectivity(wpas, hapd)
+
+def test_ieee8021x_auth_mlo_pqc_pmksa_caching(dev, apdev):
+    """IEEE 802.1X Authentication frames: PQC AKM with PMKSA caching reuse"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-pqc-pmksa"
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="")
+        params.update(hostapd.radius_params())
+        params["ieee8021x"] = "1"
+        params["rsn_pairwise"] = "GCMP-256"
+        params["group_cipher"] = "GCMP-256"
+        # Only BIP-GMAC-256 is accepted once a security profile is selected.
+        params["group_mgmt_cipher"] = "BIP-GMAC-256"
+        params["security_profiles"] = "18"
+        params["eap_using_authentication_frames"] = "1"
+        params["assoc_frame_encryption"] = "1"
+        params["pmksa_caching_privacy"] = "1"
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        wpas.set("security_profiles", "1")
+
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP",
+                     ieee80211w="2",
+                     pairwise="GCMP-256",
+                     group="GCMP-256",
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412",
+                     pmksa_privacy="1",
+                     eap_over_auth_frame="1",
+                     security_profiles="18")
+
+        hapd0.wait_sta()
+        hwsim_utils.test_connectivity(wpas, hapd0)
+
+        ap_mld_addr = hapd0.own_mld_addr()
+        pmksa1 = wpas.get_pmksa(ap_mld_addr)
+        if not pmksa1:
+            raise Exception("No PMKSA cache entry after the initial connection")
+
+        wpas.request("DISCONNECT")
+        wpas.wait_disconnected()
+        wpas.dump_monitor()
+
+        # The reconnect is expected to reuse the cached PMKSA. The
+        # Authentication frames then carry no EAP exchange, but they still
+        # contribute to the transcript used for the PTK derivation.
+        wpas.request("RECONNECT")
+        ev = wpas.wait_event(["CTRL-EVENT-EAP-STARTED",
+                              "CTRL-EVENT-CONNECTED"], timeout=15)
+        if ev is None:
+            raise Exception("Reconnect timed out")
+        if "CTRL-EVENT-EAP-STARTED" in ev:
+            raise Exception("Unexpected EAP exchange instead of PMKSA caching")
+
+        hapd0.wait_sta()
+
+        sta = hapd0.get_sta(wpas.own_addr())
+        if sta["AKMSuiteSelector"] != '00-0f-ac-31':
+            raise Exception("Incorrect AKMSuiteSelector after PMKSA caching: " +
+                            sta["AKMSuiteSelector"])
+
+        val = wpas.get_status_field("security_profile")
+        if val != "18":
+            raise Exception("Unexpected security_profile after PMKSA caching: " +
+                            str(val))
+
+        pmksa2 = wpas.get_pmksa(ap_mld_addr)
+        if not pmksa2:
+            raise Exception("No PMKSA cache entry after PMKSA caching")
+        # The cached PMK is reused, but PMKID privacy re-derives the PMKID from
+        # the nonces exchanged in this association.
+        if pmksa2['pmkid'] == pmksa1['pmkid']:
+            raise Exception("PMKID was not re-derived for the new association")
+
+        hwsim_utils.test_connectivity(wpas, hapd0)
+
+def test_ieee8021x_auth_mlo_pqc_implied_config(dev, apdev):
+    """IEEE 802.1X Authentication frames: PQC AKM with implied configuration"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-pqc-implied"
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="")
+        params.update(hostapd.radius_params())
+        params["ieee8021x"] = "1"
+        params["rsn_pairwise"] = "GCMP-256"
+        params["group_cipher"] = "GCMP-256"
+        # Only BIP-GMAC-256 is accepted once a security profile is selected.
+        params["group_mgmt_cipher"] = "BIP-GMAC-256"
+        params["security_profiles"] = "18"
+        params["eap_using_authentication_frames"] = "1"
+        params["assoc_frame_encryption"] = "1"
+        params["pmksa_caching_privacy"] = "1"
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        wpas.set("security_profiles", "1")
+
+        # ieee80211w, pmksa_privacy and eap_over_auth_frame are implied by the
+        # PQC security profile and are not configured here.
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP",
+                     pairwise="GCMP-256",
+                     group="GCMP-256",
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412",
+                     security_profiles="18")
+
+        hapd0.wait_sta()
+
+        sta = hapd0.get_sta(wpas.own_addr())
+        if sta["AKMSuiteSelector"] != '00-0f-ac-31':
+            raise Exception("Incorrect AKMSuiteSelector: " +
+                            sta["AKMSuiteSelector"])
+
+        val = wpas.get_status_field("security_profile")
+        if val != "18":
+            raise Exception("Unexpected security_profile: " + str(val))
+
+        hwsim_utils.test_connectivity(wpas, hapd0)
+
 def test_ieee8021x_auth_connect_disconnect_reconnect(dev, apdev):
     """IEEE 802.1X Authentication frames: non-MLO connect/disconnect/reconnect"""
     ssid = "test-ieee8021x-auth-cdr"
@@ -882,6 +1462,63 @@ def test_ieee8021x_auth_connect_disconnect_reconnect(dev, apdev):
         dev[0].wait_connected(timeout=15, error="Reconnect timed out")
         hapd.wait_sta()
         hwsim_utils.test_connectivity(dev[0], hapd)
+
+def test_ieee8021x_auth_kdk_secure_ltf(dev, apdev):
+    """IEEE 802.1X Authentication frames with Secure LTF on both peers"""
+    run_ieee8021x_auth_kdk_secure_ltf(apdev, True, True)
+
+def test_ieee8021x_auth_kdk_secure_ltf_no_ap_support(dev, apdev):
+    """IEEE 802.1X Authentication frames without AP Secure LTF support"""
+    run_ieee8021x_auth_kdk_secure_ltf(apdev, False, True)
+
+def test_ieee8021x_auth_kdk_secure_ltf_no_sta_support(dev, apdev):
+    """IEEE 802.1X Authentication frames without STA Secure LTF support"""
+    run_ieee8021x_auth_kdk_secure_ltf(apdev, True, False)
+
+def run_ieee8021x_auth_kdk_secure_ltf(apdev, ap_secure_ltf, sta_secure_ltf):
+    ssid = "test-ieee8021x-auth-sec-ltf"
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = "WPA-EAP-SHA256"
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    if ap_secure_ltf:
+        params["driver_params"] = "secure_ltf=1"
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+    drv_params = "secure_ltf=1" if sta_secure_ltf else None
+    wpas.interface_add("wlan5", drv_params=drv_params)
+
+    try:
+        wpas.connect(ssid,
+                     key_mgmt="WPA-EAP-SHA256",
+                     eap="TLS",
+                     identity="tls user",
+                     ca_cert="auth_serv/ca.pem",
+                     client_cert="auth_serv/user.pem",
+                     private_key="auth_serv/user.key",
+                     scan_freq="2412",
+                     eap_over_auth_frame="1")
+
+        hapd.wait_sta()
+        sta = hapd.get_sta(wpas.own_addr())
+        if sta.get("auth_alg") != "8":
+            raise Exception("Expected IEEE 802.1X auth (8), got: " +
+                            str(sta.get("auth_alg")))
+
+        ptksa = wpas.get_ptksa(hapd.own_addr(), "CCMP")
+        if not ptksa:
+            raise Exception("No PTKSA entry for IEEE 802.1X authentication")
+
+        secure_ltf = ap_secure_ltf and sta_secure_ltf
+        if secure_ltf and not ptksa["kdk"]:
+            raise Exception("KDK was not derived with Secure LTF")
+        if not secure_ltf and ptksa["kdk"]:
+            raise Exception("KDK derived without Secure LTF on both peers")
+
+        hwsim_utils.test_connectivity(wpas, hapd)
+    finally:
+        wpas.interface_remove("wlan5")
 
 def test_ieee8021x_auth_alg_legacy_akm_wpa_eap(dev, apdev):
     """Legacy WPA-EAP authentication with AKM 1 (supplicant should not use IEEE 802.1X Authentication frames with AKM 1)"""
@@ -1062,6 +1699,66 @@ def test_ieee8021x_auth_alg_eap_tls_gtk_rekey(dev, apdev):
         raise Exception("GTK rekey timed out")
 
     hwsim_utils.test_connectivity(dev[0], hapd)
+
+def run_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev, privacy=False,
+                                             eap_reauth=False):
+    ssid = "test-ieee8021x-tls-ptk-rekey"
+
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = "WPA-EAP-SHA256"
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    params["pmksa_caching_privacy"] = "1" if privacy else "0"
+
+    hapd = hostapd.add_ap(apdev[0], params)
+
+    dev[0].connect(ssid,
+                   key_mgmt="WPA-EAP-SHA256",
+                   eap="TLS",
+                   identity="tls user",
+                   ca_cert="auth_serv/ca.pem",
+                   client_cert="auth_serv/user.pem",
+                   private_key="auth_serv/user.key",
+                   scan_freq="2412",
+                   pmksa_privacy="1" if privacy else "0",
+                   eap_over_auth_frame="1")
+
+    hapd.wait_sta()
+    time.sleep(1)
+    if eap_reauth:
+        if "OK" not in hapd.request("EAPOL_REAUTH " + dev[0].own_addr()):
+            raise Exception("EAPOL_REAUTH failed")
+        ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED"], timeout=5)
+        if ev is None:
+            raise Exception("EAP authentication did not start")
+        ev = dev[0].wait_event(["CTRL-EVENT-EAP-SUCCESS"], timeout=5)
+        if ev is None:
+            raise Exception("EAP authentication did not succeed")
+    else:
+        if "OK" not in hapd.request("REKEY_PTK " + dev[0].own_addr()):
+            raise Exception("REKEY_PTK failed")
+        ev = dev[0].wait_event(["WPA: Key negotiation completed"], timeout=5)
+        if ev is None:
+            raise Exception("PTK rekey timed out")
+
+    hwsim_utils.test_connectivity(dev[0], hapd)
+
+def test_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and PTK rekey"""
+    run_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev)
+
+def test_ieee8021x_auth_alg_eap_tls_ptk_rekey_privacy(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and PTK rekey with PMKID privacy"""
+    run_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev, privacy=True)
+
+def test_ieee8021x_auth_alg_eap_tls_eap_reauth(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and EAP reauth"""
+    run_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev, eap_reauth=True)
+
+def test_ieee8021x_auth_alg_eap_tls_eap_reauth_privacy(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and EAP reauth with PMKID privacy"""
+    run_ieee8021x_auth_alg_eap_tls_ptk_rekey(dev, apdev, privacy=True,
+                                             eap_reauth=True)
 
 def test_ieee8021x_auth_protocol_eap_tls_pmksa_not_found_by_ap(dev, apdev):
     """IEEE 802.1X authentication with PMKSA caching fallback when AP does not recognize PMKID"""
@@ -1554,3 +2251,980 @@ def test_ieee8021x_auth_mixed_concurrent(dev, apdev):
     # (Key Delivery element), so broadcast should work immediately.
     hwsim_utils.test_connectivity(dev[0], dev[1])
     hwsim_utils.test_connectivity(dev[1], dev[0])
+
+def _run_ieee8021x_auth_security_profile_pqc(dev, apdev, expected_akm,
+                                             expected_profile, mldsa=False):
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-secprof-pqc"
+
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    # The PQC AKM and the PQC profile are implied by the security profile.
+    params["wpa_key_mgmt"] = ""
+    params["rsn_pairwise"] = "GCMP-256"
+    params["group_cipher"] = "GCMP-256"
+    params["ieee80211w"] = "2"
+    params["security_profiles"] = str(expected_profile)
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    params["pmksa_caching_privacy"] = "1"
+    if mldsa:
+        params.update(MLDSA_AP_PARAMS)
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    if mldsa:
+        check_mldsa_support(hapd)
+        check_mldsa_support(dev[0])
+        certs = MLDSA_STA_CERTS
+    else:
+        certs = {"ca_cert": "auth_serv/ca.pem",
+                 "client_cert": "auth_serv/user.pem",
+                 "private_key": "auth_serv/user.key"}
+
+    try:
+        dev[0].set("security_profiles", "1")
+    except:
+        raise HwsimSkip("Security profiles not supported")
+
+    dev[0].connect(ssid,
+                   key_mgmt="WPA-EAP",
+                   ieee80211w="2",
+                   pairwise="GCMP-256",
+                   group="GCMP-256",
+                   eap="TLS",
+                   identity="tls user",
+                   scan_freq="2412",
+                   pmksa_privacy="1",
+                   eap_over_auth_frame="1",
+                   security_profiles=str(expected_profile),
+                   **certs)
+
+    hapd.wait_sta()
+    sta = hapd.get_sta(dev[0].own_addr())
+
+    if sta["AKMSuiteSelector"] != expected_akm:
+        raise Exception("Incorrect AKMSuiteSelector value: " +
+                        sta["AKMSuiteSelector"])
+
+    val = dev[0].get_status_field("security_profile")
+    if val != str(expected_profile):
+        raise Exception("Unexpected security_profile: " + str(val))
+
+    # Each profile uses a different hash and key length in the transcript based
+    # PTK derivation, so a mismatch only shows up as a data path failure.
+    hwsim_utils.test_connectivity(dev[0], hapd)
+
+    # The EAPOL-Key integrity and key wrap algorithms are AKM defined for the
+    # PQC AKMs, but their lengths follow the profile.
+    if "OK" not in hapd.request("REKEY_GTK"):
+        raise Exception("REKEY_GTK failed")
+    ev = dev[0].wait_event(["RSN: Group rekeying completed"], timeout=5)
+    if ev is None:
+        raise Exception("GTK rekey timed out")
+
+    hwsim_utils.test_connectivity(dev[0], hapd)
+
+    # Disconnect and reconnect to verify PMKSA caching works
+    for i in range(2):
+        dev[0].request("DISCONNECT")
+        dev[0].wait_disconnected(timeout=5)
+        dev[0].request("RECONNECT")
+        dev[0].wait_connected(timeout=15,
+                              error="Reconnect %d timed out" % (i + 1))
+        hapd.wait_sta()
+        sta = hapd.get_sta(dev[0].own_addr())
+        if sta["AKMSuiteSelector"] != expected_akm:
+            raise Exception("Incorrect AKMSuiteSelector after reconnect %d: " %
+                            (i + 1) + sta["AKMSuiteSelector"])
+        hwsim_utils.test_connectivity(dev[0], hapd)
+
+def test_ieee8021x_auth_alg_eap_tls_security_profile_16(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and Security Profile 16 (PQC profile 0)"""
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 16)
+
+def test_ieee8021x_auth_alg_eap_tls_security_profile_17(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and Security Profile 17 (PQC profile 1)"""
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 17)
+
+def test_ieee8021x_auth_alg_eap_tls_security_profile_18(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and Security Profile 18 (PQC profile 2)"""
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 18)
+
+def test_ieee8021x_auth_alg_eap_tls_security_profile_19(dev, apdev):
+    """IEEE 802.1X authentication with EAP-TLS and Security Profile 19 (PQC profile 3)"""
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 19)
+
+def test_ieee8021x_auth_alg_eap_tls_mldsa(dev, apdev):
+    """IEEE 802.1X authentication using Authentication frames with ML-DSA certificates"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-ieee8021x-auth-mldsa"
+
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = "WPA-EAP-SHA256"
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    params.update(MLDSA_AP_PARAMS)
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    check_mldsa_support(hapd)
+    check_mldsa_support(dev[0])
+
+    dev[0].connect(ssid,
+                   key_mgmt="WPA-EAP-SHA256",
+                   eap="TLS",
+                   identity="tls user",
+                   scan_freq="2412",
+                   eap_over_auth_frame="1",
+                   **MLDSA_STA_CERTS)
+
+    hapd.wait_sta()
+    sta = hapd.get_sta(dev[0].own_addr())
+
+    if sta["AKMSuiteSelector"] != '00-0f-ac-5':
+        raise Exception("Incorrect AKMSuiteSelector value: " + sta["AKMSuiteSelector"])
+
+    ver = dev[0].get_status_field("eap_tls_version")
+    if ver != "TLSv1.3":
+        raise Exception("Unexpected TLS version: " + str(ver))
+
+def test_ieee8021x_auth_alg_eap_tls_mldsa_security_profile_18(dev, apdev):
+    """IEEE 802.1X authentication with Security Profile 18 and ML-DSA certificates"""
+    # Fully post-quantum: ML-KEM in the PTK derivation and ML-DSA in the
+    # credential used for the EAP authentication.
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 18,
+                                             mldsa=True)
+
+def test_ieee8021x_auth_alg_eap_tls_mldsa_security_profile_19(dev, apdev):
+    """IEEE 802.1X authentication with Security Profile 19 and ML-DSA certificates"""
+    _run_ieee8021x_auth_security_profile_pqc(dev, apdev, "00-0f-ac-31", 19,
+                                             mldsa=True)
+
+def mgmt_rx_process(hapd, frame):
+    cmd = "MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + frame
+    if "OK" not in hapd.request(cmd):
+        raise Exception("MGMT_RX_PROCESS failed")
+
+def build_802_1x_auth_frame(hapd, addr, auth_transaction=1, status=0, body=b''):
+    bssid = hapd.own_addr().replace(':', '')
+    hdr = "b0003a01" + bssid + addr.replace(':', '') + bssid + "1000"
+    fixed = struct.pack("<HHH", WLAN_AUTH_802_1X, auth_transaction, status)
+    return hdr + binascii.hexlify(fixed + body).decode()
+
+def eapol_start_encap():
+    """Encapsulation Length field followed by an EAPOL-Start PDU"""
+    pdu = struct.pack(">BBH", 2, 1, 0)
+    return struct.pack("<H", len(pdu)) + pdu
+
+def test_ieee8021x_auth_alg_not_enabled(dev, apdev):
+    """IEEE 802.1X over Authentication frames when the AP has not enabled them"""
+    ssid = "test-ieee8021x-auth-not-enabled"
+
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = "WPA-EAP-SHA256"
+    params["ieee80211w"] = "2"
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    hapd.set("ext_mgmt_frame_handling", "1")
+
+    # The AP rejects the frame before a STA entry has been allocated.
+    mgmt_rx_process(hapd, build_802_1x_auth_frame(hapd, "02:03:04:05:06:07",
+                                                  body=eapol_start_encap()))
+
+    if "PONG" not in hapd.request("PING"):
+        raise Exception("hostapd did not survive the Authentication frame")
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+
+    dev[0].connect(ssid,
+                   key_mgmt="WPA-EAP-SHA256",
+                   ieee80211w="2",
+                   eap="TLS",
+                   identity="tls user",
+                   ca_cert="auth_serv/ca.pem",
+                   client_cert="auth_serv/user.pem",
+                   private_key="auth_serv/user.key",
+                   scan_freq="2412")
+
+def test_ieee8021x_auth_pqc_akm_without_pqc_element(dev, apdev):
+    """IEEE 802.1X over Authentication frames with a PQC AKM and no PQC Parameter element"""
+    if "EAP-PQC" not in dev[0].get_capability("key_mgmt"):
+        raise HwsimSkip("EAP-PQC not supported")
+
+    ssid = "test-ieee8021x-auth-pqc-no-elem"
+
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    params["wpa_key_mgmt"] = ""
+    params["rsn_pairwise"] = "GCMP-256"
+    params["group_cipher"] = "GCMP-256"
+    params["ieee80211w"] = "2"
+    params["security_profiles"] = "18"
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    params["pmksa_caching_privacy"] = "1"
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    hapd.set("ext_mgmt_frame_handling", "1")
+
+    # AKM Suite Selector element advertising 00-0F-AC:31 without the PQC
+    # Parameter element that carries the security profile.
+    akm = struct.pack(">BBBBBBB", 255, 5, 114, 0x00, 0x0f, 0xac, 31)
+    body = eapol_start_encap() + akm
+
+    mgmt_rx_process(hapd, build_802_1x_auth_frame(hapd, "02:03:04:05:06:07",
+                                                  body=body))
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+
+    dev[0].set("security_profiles", "1")
+    dev[0].connect(ssid,
+                   key_mgmt="WPA-EAP",
+                   ieee80211w="2",
+                   pairwise="GCMP-256",
+                   group="GCMP-256",
+                   eap="TLS",
+                   identity="tls user",
+                   ca_cert="auth_serv/ca.pem",
+                   client_cert="auth_serv/user.pem",
+                   private_key="auth_serv/user.key",
+                   scan_freq="2412",
+                   pmksa_privacy="1",
+                   eap_over_auth_frame="1",
+                   security_profiles="18")
+
+    hapd.wait_sta()
+    sta = hapd.get_sta(dev[0].own_addr())
+    if sta["AKMSuiteSelector"] != "00-0f-ac-31":
+        raise Exception("Incorrect AKMSuiteSelector value: " +
+                        sta["AKMSuiteSelector"])
+
+    val = dev[0].get_status_field("security_profile")
+    if val != "18":
+        raise Exception("Unexpected security_profile: " + str(val))
+
+SECURITY_PROFILE_MAX = 23
+SECURITY_PROFILE_8021X_PQC_0 = 16
+SECURITY_PROFILE_8021X_PQC_1 = 17
+SECURITY_PROFILE_8021X_PQC_2 = 18
+SECURITY_PROFILE_8021X_PQC_3 = 19
+
+RSN_AKM_802_1X_PQC = b'\x00\x0f\xac\x1f'
+RSN_AKM_FT_802_1X_PQC = b'\x00\x0f\xac\x20'
+RSN_CIPHER_GCMP_256 = b'\x00\x0f\xac\x09'
+
+def pqc_ap_params(ssid, profiles=str(SECURITY_PROFILE_8021X_PQC_2)):
+    """AP parameters for IEEE 802.1X over Authentication frames with EAP-PQC"""
+    params = hostapd.wpa2_eap_params(ssid=ssid)
+    # The PQC AKM has no wpa_key_mgmt name of its own; it is implied by the
+    # configured security profiles.
+    params["wpa_key_mgmt"] = ""
+    # Only BIP-GMAC-256 is accepted once a security profile is selected.
+    params["group_mgmt_cipher"] = "BIP-GMAC-256"
+    params["rsn_pairwise"] = "GCMP-256"
+    params["group_cipher"] = "GCMP-256"
+    params["ieee80211w"] = "2"
+    params["security_profiles"] = profiles
+    params["eap_using_authentication_frames"] = "1"
+    params["assoc_frame_encryption"] = "1"
+    params["pmksa_caching_privacy"] = "1"
+    return params
+
+# EAP-PSK keeps the Authentication frames small enough to be forwarded over
+# the control interface, unlike the certificate exchange of EAP-TLS.
+EAP_PSK_PARAMS = {"eap": "PSK",
+                  "identity": "psk.user@example.com",
+                  "password_hex": "0123456789abcdef0123456789abcdef"}
+
+EAP_TLS_PARAMS = {"eap": "TLS",
+                  "identity": "tls user",
+                  "ca_cert": "auth_serv/ca.pem",
+                  "client_cert": "auth_serv/user.pem",
+                  "private_key": "auth_serv/user.key"}
+
+def pqc_connect(dev, ssid, profiles=str(SECURITY_PROFILE_8021X_PQC_2),
+                eap_params=EAP_TLS_PARAMS, **kwargs):
+    """Connect with EAP-PQC using IEEE 802.1X over Authentication frames"""
+    kwargs.setdefault("security_profiles", profiles)
+    dev.set("security_profiles", "1")
+    dev.connect(ssid, key_mgmt="WPA-EAP", ieee80211w="2", pairwise="GCMP-256",
+                group="GCMP-256", scan_freq="2412", pmksa_privacy="1",
+                eap_over_auth_frame="1", **eap_params, **kwargs)
+
+def rsne_elem(akm=RSN_AKM_802_1X_PQC, add_pmkid=False):
+    """Build an RSNE with GCMP-256 and the given AKM suite selector"""
+    data = struct.pack("<H", 1) + RSN_CIPHER_GCMP_256
+    data += struct.pack("<H", 1) + RSN_CIPHER_GCMP_256
+    data += struct.pack("<H", 1) + akm
+    data += struct.pack("<H", 0x00c0)
+    if add_pmkid:
+        data += binascii.unhexlify('0100' + 16*'ee')
+    return struct.pack("BB", WLAN_EID_RSN, len(data)) + data
+
+def nonce_elem(nonce=32 * b'\x11'):
+    """Build a Nonce element"""
+    return struct.pack("BBB", WLAN_EID_EXTENSION, 1 + len(nonce),
+                       WLAN_EID_EXT_NONCE) + nonce
+
+def akm_suite_selector_elem(akm=RSN_AKM_802_1X_PQC):
+    """Build an AKM Suite Selector element"""
+    return struct.pack("BBB", WLAN_EID_EXTENSION, 1 + len(akm),
+                       WLAN_EID_EXT_AKM_SUITE_SELECTOR) + akm
+
+def pqc_parameter_elem(sec_prof, content_present, payload=b'', datalen=None):
+    """Build a PQC Parameter element carried in an Extended Length element"""
+    data = struct.pack("BB", sec_prof, content_present) + payload
+    if datalen is None:
+        datalen = len(data)
+    return struct.pack("<BHH", WLAN_EID_EXT_LEN_ELEM,
+                       WLAN_EID_EXT_LEN_PQC_PARAMETER, datalen) + data
+
+def enc_assoc_auth_body(pqc_elem, add_pmkid=False):
+    """Build the body of the first IEEE 802.1X Authentication frame
+
+    The AP only processes the PQC Parameter element when the STA indicates
+    support for (re)association frame encryption and includes an RSNE and a
+    Nonce element.
+    """
+    return eapol_start_encap() + \
+        rsnxe_elem([WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION,
+                    WLAN_RSNX_CAPAB_802_1X_IN_AUTH_FRAMES,
+                    WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY]) + \
+        rsne_elem(add_pmkid=add_pmkid) + nonce_elem() + pqc_elem
+
+def auth_resp_status(hapd, timeout=5):
+    """Get the status code of the Authentication frame sent by the AP
+
+    Returns None if the AP did not respond.
+    """
+    ev = hapd.wait_event(["MGMT-TX-STATUS"], timeout=timeout)
+    if ev is None:
+        return None
+    buf = binascii.unhexlify(ev.split("buf=")[1].split(' ')[0])
+    if len(buf) < 30:
+        raise Exception("Too short Authentication frame from the AP")
+    alg, transaction, status = struct.unpack("<HHH", buf[24:30])
+    if alg != WLAN_AUTH_802_1X:
+        raise Exception("Unexpected authentication algorithm %d" % alg)
+    return status
+
+def test_ieee8021x_auth_pqc_invalid_parameters(dev, apdev):
+    """IEEE 802.1X over Authentication frames with an invalid PQC Parameters element"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-invalid"
+    # Advertise a security profile without an ECP group (16) and one with an
+    # ECP group (18) so that both Content Present variants can be exercised.
+    profiles = "%d %d" % (SECURITY_PROFILE_8021X_PQC_0,
+                          SECURITY_PROFILE_8021X_PQC_2)
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid, profiles=profiles))
+
+    # The ECDH public key is the x coordinate of the point, i.e., the prime
+    # length of ECP group 20 (P-384) used by security profile 18.
+    p384_x = 48 * b'\xff'
+
+    tests = [("Security profile number above the maximum",
+              pqc_parameter_elem(SECURITY_PROFILE_MAX + 1, 1),
+              WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE),
+             ("Security profile not advertised by the AP",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_1, 3),
+              WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE),
+             ("Security profile without a PQC profile",
+              pqc_parameter_elem(3, 1),
+              WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE),
+             ("Invalid Content Present value",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 7),
+              WLAN_STATUS_UNSPECIFIED_FAILURE),
+             ("Missing ECDH public key for a profile with an ECP group",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_2, 1,
+                                 32 * b'\x00'),
+              WLAN_STATUS_UNSPECIFIED_FAILURE),
+             ("Unexpected ECDH public key for a profile without an ECP group",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 3, p384_x),
+              WLAN_STATUS_UNSPECIFIED_FAILURE),
+             ("Truncated ECDH public key",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_2, 3,
+                                 8 * b'\x00'),
+              WLAN_STATUS_INVALID_PUBLIC_KEY),
+             ("Invalid ECDH public key",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_2, 3,
+                                 p384_x + 32 * b'\x00'),
+              WLAN_STATUS_INVALID_PUBLIC_KEY),
+             ("Invalid ML-KEM encapsulation key",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 1,
+                                 32 * b'\x00'),
+              WLAN_STATUS_INVALID_ML_KEM_PARAMETER)]
+
+    hapd.set("ext_mgmt_frame_handling", "1")
+    for i, (note, elem, expected) in enumerate(tests):
+        logger.info(note)
+        # Use a separate address for each case so that the AP always starts
+        # from a new STA entry.
+        addr = "02:03:04:05:06:%02x" % i
+        hapd.dump_monitor()
+        body = enc_assoc_auth_body(elem, add_pmkid=True)
+        frame = build_802_1x_auth_frame(hapd, addr, body=body)
+        mgmt_rx_process(hapd, frame)
+        status = auth_resp_status(hapd)
+        if status != expected:
+            raise Exception("Unexpected status code %s (expected %d) for: %s" %
+                            (str(status), expected, note))
+
+    if "PONG" not in hapd.request("PING"):
+        raise Exception("hostapd did not survive the Authentication frames")
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+    pqc_connect(dev[0], ssid)
+
+def test_ieee8021x_auth_pqc_ext_len_elem_parsing(dev, apdev):
+    """IEEE 802.1X over Authentication frames with a malformed Extended Length element"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-ele"
+    profiles = "%d %d" % (SECURITY_PROFILE_8021X_PQC_0,
+                          SECURITY_PROFILE_8021X_PQC_2)
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid, profiles=profiles))
+
+    # A PQC Parameter element without any Content Present information
+    valid = pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 0)
+
+    tests = [("Truncated Extended Length element header",
+              struct.pack("<BH", WLAN_EID_EXT_LEN_ELEM,
+                          WLAN_EID_EXT_LEN_PQC_PARAMETER), False),
+             ("Length field beyond the end of the frame",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 0,
+                                 datalen=1000), False),
+             ("Zero length PQC Parameter element",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 0)[:5], False),
+             ("PQC Parameter element without the Content Present field",
+              struct.pack("<BHH", WLAN_EID_EXT_LEN_ELEM,
+                          WLAN_EID_EXT_LEN_PQC_PARAMETER, 1) + b'\x10',
+              False),
+             ("Unknown Extended Length Element ID",
+              struct.pack("<BHH", WLAN_EID_EXT_LEN_ELEM, 0xffff, 2) +
+              b'\x10\x00', False),
+             # An unknown Extended Length element is skipped based on its
+             # Length field, so the elements that follow it are still parsed.
+             ("Unknown Extended Length Element ID before a valid element",
+              struct.pack("<BHH", WLAN_EID_EXT_LEN_ELEM, 0xffff, 0) + valid,
+              True)]
+
+    hapd.set("ext_mgmt_frame_handling", "1")
+    for i, (note, elem, accept) in enumerate(tests):
+        logger.info(note)
+        addr = "02:03:04:05:07:%02x" % i
+        hapd.dump_monitor()
+        body = enc_assoc_auth_body(elem)
+        frame = build_802_1x_auth_frame(hapd, addr, body=body)
+        mgmt_rx_process(hapd, frame)
+        status = auth_resp_status(hapd, timeout=1)
+        if accept:
+            if status != 0:
+                raise Exception("AP rejected the frame (status %s) for: %s" %
+                                (str(status), note))
+        elif status == 0:
+            # The AP may either drop the frame or reject it, but it must not
+            # accept it.
+            raise Exception("AP accepted the frame for: " + note)
+        if "PONG" not in hapd.request("PING"):
+            raise Exception("hostapd did not survive: " + note)
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+    pqc_connect(dev[0], ssid)
+
+def test_ieee8021x_auth_pqc_akm_not_in_rsne(dev, apdev):
+    """PQC AKMs are not required to be advertised in the RSNE of Beacon and Probe Response frames"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-rsne"
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid))
+    bssid = apdev[0]['bssid']
+
+    dev[0].scan_for_bss(bssid, freq=2412)
+
+    for field in ["ie", "beacon_ie"]:
+        rsne = get_bss_elem(dev[0], bssid, WLAN_EID_RSN, field=field)
+        if rsne is None:
+            if field == "beacon_ie":
+                continue
+            raise Exception("No RSNE in " + field)
+        akms = rsne_akm_suites(rsne)
+        logger.info("%s RSNE AKM suites: %s" %
+                    (field, [binascii.hexlify(a).decode() for a in akms]))
+        # IEEE P802.11bt/D1.0, 12.12.10: the PQC AKM suite selectors are not
+        # advertised in the RSNE; the Security Profile element is used instead.
+        for akm in [RSN_AKM_802_1X_PQC, RSN_AKM_FT_802_1X_PQC]:
+            if akm in akms:
+                raise Exception("PQC AKM %s advertised in the %s RSNE" %
+                                (binascii.hexlify(akm).decode(), field))
+
+        secp = get_bss_elem(dev[0], bssid, WLAN_EID_EXTENSION,
+                            ext_id=WLAN_EID_EXT_SECURITY_PROFILE, field=field)
+        if secp is None:
+            raise Exception("No Security Profile element in " + field)
+        # [reduced RSN capabilities][indication][bitmap]
+        bitmap_octets = secp[1] & 0x0f
+        if not bitmap_octets or len(secp) < 2 + bitmap_octets:
+            raise Exception("Invalid Security Profile element in " + field)
+        bitmap = secp[2:2 + bitmap_octets]
+        prof = SECURITY_PROFILE_8021X_PQC_2
+        if not bitmap[prof // 8] & (1 << (prof % 8)):
+            raise Exception("Security Profile %d not advertised in %s" %
+                            (prof, field))
+
+    # The AKM is still usable even though it is not advertised in the RSNE.
+    pqc_connect(dev[0], ssid)
+    hapd.wait_sta()
+    sta = hapd.get_sta(dev[0].own_addr())
+    if sta["AKMSuiteSelector"] != "00-0f-ac-31":
+        raise Exception("Incorrect AKMSuiteSelector value: " +
+                        sta["AKMSuiteSelector"])
+
+def test_ieee8021x_auth_pqc_rsnxe_capab(dev, apdev):
+    """RSNXE capabilities for IEEE 802.1X over Authentication frames"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-rsnxe"
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid))
+    bssid = apdev[0]['bssid']
+
+    dev[0].scan_for_bss(bssid, freq=2412)
+
+    for field in ["ie", "beacon_ie"]:
+        rsnxe = get_bss_elem(dev[0], bssid, WLAN_EID_RSNX, field=field)
+        if rsnxe is None:
+            if field == "beacon_ie":
+                continue
+            raise Exception("No RSNXE in " + field)
+        logger.info("%s RSNXE: %s" % (field, binascii.hexlify(rsnxe).decode()))
+        # IEEE P802.11bt/D1.0, 12.12.10 requires the IEEE 802.1X
+        # Authentication Utilizing Authentication Frame Support field to be
+        # set when the AP supports IEEE 802.1X over Authentication frames.
+        # While these are not required to be in the RSNXE since the Security
+        # Profile element is used, the AP configuration in this test cases does
+        # include them in both those elements.
+        for (bit, name) in [(WLAN_RSNX_CAPAB_802_1X_IN_AUTH_FRAMES,
+                             "IEEE 802.1X in Authentication frames"),
+                            (WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION,
+                             "(Re)Association frame encryption"),
+                            (WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY,
+                             "PMKSA caching privacy")]:
+            if not rsnxe_capab(rsnxe, bit):
+                raise Exception("%s not indicated in the %s RSNXE" %
+                                (name, field))
+
+    pqc_connect(dev[0], ssid)
+
+def test_ieee8021x_auth_pqc_profile_negotiation(dev, apdev):
+    """IEEE 802.1X over Authentication frames with PQC profile negotiation"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-negotiation"
+
+    # The AP advertises only security profile 19.
+    prof3 = str(SECURITY_PROFILE_8021X_PQC_3)
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid, profiles=prof3))
+    pqc_connect(dev[0], ssid,
+                profiles="%d %d" % (SECURITY_PROFILE_8021X_PQC_1,
+                                    SECURITY_PROFILE_8021X_PQC_3))
+    val = dev[0].get_status_field("security_profile")
+    if val != str(SECURITY_PROFILE_8021X_PQC_3):
+        raise Exception("Unexpected security_profile: " + str(val))
+    hapd.wait_sta()
+    hwsim_utils.test_connectivity(dev[0], hapd)
+
+    # IEEE P802.11bt/D1.0, 12.12.10: PQC profile 2 is mandatory, so
+    # security profile 18 is the default when neither side configures one.
+    hapd2 = hostapd.add_ap(apdev[1], pqc_ap_params(ssid + "-2"))
+    pqc_connect(dev[1], ssid + "-2")
+    val = dev[1].get_status_field("security_profile")
+    if val != str(SECURITY_PROFILE_8021X_PQC_2):
+        raise Exception("Unexpected default security_profile: " + str(val))
+    hapd2.wait_sta()
+    hwsim_utils.test_connectivity(dev[1], hapd2)
+
+def test_ieee8021x_auth_pqc_profile_preference(dev, apdev):
+    """IEEE 802.1X over Authentication frames with an unsupported PQC profile"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-preference"
+
+    # The AP advertises security profiles 16 and 19, but only 19 is supported
+    # locally, so security profile 19 has to be selected.
+    profiles = "%d %d" % (SECURITY_PROFILE_8021X_PQC_0,
+                          SECURITY_PROFILE_8021X_PQC_3)
+    hostapd.add_ap(apdev[0], pqc_ap_params(ssid, profiles=profiles))
+    pqc_connect(dev[0], ssid, profiles=str(SECURITY_PROFILE_8021X_PQC_3))
+    val = dev[0].get_status_field("security_profile")
+    if val != str(SECURITY_PROFILE_8021X_PQC_3):
+        raise Exception("Unexpected security_profile: " + str(val))
+
+def _verify_pqc_roam(dev, hapd, bssid, profile, note):
+    if dev.get_status_field("bssid") != bssid:
+        raise Exception("Not connected to %s (%s)" % (bssid, note))
+
+    val = dev.get_status_field("security_profile")
+    if val != str(profile):
+        raise Exception("Unexpected security_profile %s (%s)" % (str(val),
+                                                                 note))
+
+    hapd.wait_sta(addr=dev.own_addr(), timeout=10)
+    sta = hapd.get_sta(dev.own_addr())
+    if sta["AKMSuiteSelector"] != '00-0f-ac-31':
+        raise Exception("Incorrect AKMSuiteSelector %s (%s)" %
+                        (sta["AKMSuiteSelector"], note))
+
+    hwsim_utils.test_connectivity(dev, hapd)
+
+def test_ieee8021x_auth_pqc_roam_back(dev, apdev):
+    """IEEE 802.1X over Authentication frames with PQC and roaming back to the first AP"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-roam"
+    profile = SECURITY_PROFILE_8021X_PQC_0
+    params = pqc_ap_params(ssid, profiles=str(profile))
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = apdev[0]['bssid']
+
+    pqc_connect(dev[0], ssid, profiles=str(profile))
+    _verify_pqc_roam(dev[0], hapd, bssid, profile, "initial association")
+
+    pmksa = dev[0].get_pmksa(bssid)
+    if pmksa is None:
+        raise Exception("No PMKSA cache entry created for AP1")
+
+    hapd2 = hostapd.add_ap(apdev[1], params)
+    bssid2 = apdev[1]['bssid']
+
+    logger.info("Roam to AP2")
+    dev[0].scan_for_bss(bssid2, freq="2412")
+    hapd.dump_monitor()
+    hapd2.dump_monitor()
+    dev[0].roam(bssid2)
+    _verify_pqc_roam(dev[0], hapd2, bssid2, profile, "roam to AP2")
+
+    if dev[0].get_pmksa(bssid2) is None:
+        raise Exception("No PMKSA cache entry created for AP2")
+
+    logger.info("Roam back to AP1")
+    dev[0].scan_for_bss(bssid, freq="2412", force_scan=True)
+    hapd.dump_monitor()
+    hapd2.dump_monitor()
+    dev[0].dump_monitor()
+
+    # The reassociation with AP1 has to be accepted using the PMKSA that was
+    # created during the first association, i.e., without running EAP again.
+    if "OK" not in dev[0].request("ROAM " + bssid):
+        raise Exception("ROAM back to AP1 failed")
+    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED",
+                            "CTRL-EVENT-CONNECTED",
+                            "CTRL-EVENT-DISCONNECTED"], timeout=10)
+    if ev is None:
+        raise Exception("Roaming back to AP1 timed out")
+    if "CTRL-EVENT-EAP-STARTED" in ev:
+        raise Exception("Unexpected EAP exchange when roaming back to AP1")
+    if "CTRL-EVENT-DISCONNECTED" in ev:
+        raise Exception("Disconnected instead of reassociating with AP1")
+
+    _verify_pqc_roam(dev[0], hapd, bssid, profile, "roam back to AP1")
+
+    # PMKSA caching privacy replaces the PMKID on each association, so only the
+    # presence of the entry can be checked here.
+    if dev[0].get_pmksa(bssid) is None:
+        raise Exception("No PMKSA cache entry for AP1 after roaming back")
+
+    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED",
+                            "CTRL-EVENT-SSID-TEMP-DISABLED"], timeout=5)
+    if ev is not None:
+        raise Exception("Unexpected event after roaming back: " + ev)
+
+def test_ieee8021x_auth_pqc_roam_back_no_pmksa(dev, apdev):
+    """IEEE 802.1X over Authentication frames with PQC and roaming back without a PMKSA on the AP"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-roam-nopmksa"
+    profile = SECURITY_PROFILE_8021X_PQC_0
+    params = pqc_ap_params(ssid, profiles=str(profile))
+
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = apdev[0]['bssid']
+
+    pqc_connect(dev[0], ssid, profiles=str(profile))
+    _verify_pqc_roam(dev[0], hapd, bssid, profile, "initial association")
+
+    hapd2 = hostapd.add_ap(apdev[1], params)
+    bssid2 = apdev[1]['bssid']
+
+    logger.info("Roam to AP2")
+    dev[0].scan_for_bss(bssid2, freq="2412")
+    hapd.dump_monitor()
+    hapd2.dump_monitor()
+    dev[0].roam(bssid2)
+    _verify_pqc_roam(dev[0], hapd2, bssid2, profile, "roam to AP2")
+
+    # AP1 no longer has the PMKSA, so the reassociation has to fall back to a
+    # new IEEE 802.1X exchange over Authentication frames instead of failing to
+    # obtain a PMK.
+    if "OK" not in hapd.request("PMKSA_FLUSH"):
+        raise Exception("PMKSA_FLUSH on AP1 failed")
+
+    logger.info("Roam back to AP1")
+    dev[0].scan_for_bss(bssid, freq="2412", force_scan=True)
+    hapd.dump_monitor()
+    hapd2.dump_monitor()
+    dev[0].roam(bssid)
+    _verify_pqc_roam(dev[0], hapd, bssid, profile, "roam back to AP1")
+
+    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED",
+                            "CTRL-EVENT-SSID-TEMP-DISABLED"], timeout=5)
+    if ev is not None:
+        raise Exception("Unexpected event after roaming back: " + ev)
+
+def _run_pqc_transcript(dev, hapd, ssid, tamper):
+    """Forward Authentication frames to the AP, optionally modifying one
+
+    The transcript covers the Authentication frame bodies exchanged during
+    IEEE 802.1X authentication (IEEE P802.11bt/D1.0, 12.17.5), so appending
+    an element that both sides otherwise ignore makes the AP and the STA
+    derive the PTK from different transcripts.
+    """
+
+    # A Vendor Specific element with an unassigned OUI that is ignored by the
+    # receiver but is still part of the Authentication frame body.
+    extra = struct.pack("BBBBB", WLAN_EID_VENDOR_SPECIFIC, 3, 0x00, 0x11, 0x22)
+    tampered = False
+    restarted = False
+
+    hapd.set("ext_mgmt_frame_handling", "1")
+    pqc_connect(dev, ssid, eap_params=EAP_PSK_PARAMS, wait_connect=False)
+
+    ev = None
+    for i in range(50):
+        req = hapd.mgmt_rx(timeout=5)
+        if req is None:
+            break
+        frame = req['frame']
+        if req['subtype'] == 11 and len(frame) >= 30 and \
+           struct.unpack("<H", frame[24:26])[0] == WLAN_AUTH_802_1X:
+            trans = struct.unpack("<H", frame[26:28])[0]
+            if tamper and not tampered and trans > 1:
+                logger.info("Appending an element to Authentication frame %d" %
+                            trans)
+                frame += extra
+                tampered = True
+            elif tampered and trans == 1:
+                # The STA gave up and started a new exchange that is not
+                # modified, so the modified one has already been rejected.
+                restarted = True
+                break
+        mgmt_rx_process(hapd, binascii.hexlify(frame).decode())
+        ev = dev.wait_event(["CTRL-EVENT-CONNECTED", "CTRL-EVENT-DISCONNECTED",
+                             "CTRL-EVENT-AUTH-REJECT",
+                             "CTRL-EVENT-ASSOC-REJECT"], timeout=0.1)
+        if ev:
+            break
+
+    if tamper and not tampered:
+        raise Exception("No Authentication frame was modified")
+
+    if ev is None and not restarted:
+        ev = dev.wait_event(["CTRL-EVENT-CONNECTED", "CTRL-EVENT-DISCONNECTED",
+                             "CTRL-EVENT-AUTH-REJECT",
+                             "CTRL-EVENT-ASSOC-REJECT"], timeout=10)
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+    return ev is not None and "CTRL-EVENT-CONNECTED" in ev
+
+def test_ieee8021x_auth_pqc_transcript_mismatch(dev, apdev):
+    """IEEE 802.1X over Authentication frames with PQC and a modified transcript"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-transcript"
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid))
+
+    dev[0].note("Unmodified connection")
+    # Verify that forwarding the frames unmodified results in a successful
+    # connection so that the negative case below cannot pass for the wrong
+    # reason.
+    if not _run_pqc_transcript(dev[0], hapd, ssid, False):
+        raise Exception("Connection failed without modifying the transcript")
+
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].request("REMOVE_NETWORK all")
+    dev[0].dump_monitor()
+    hapd.dump_monitor()
+
+    dev[0].note("Modified connection")
+    if _run_pqc_transcript(dev[0], hapd, ssid, True):
+        raise Exception("Connection succeeded with a modified transcript")
+    dev[0].request("DISCONNECT")
+    dev[0].wait_disconnected()
+    dev[0].dump_monitor()
+
+    if "PONG" not in hapd.request("PING"):
+        raise Exception("hostapd did not survive the modified transcript")
+
+def build_802_1x_auth_resp(hapd, addr, auth_transaction=2, status=0, body=b''):
+    """Build an IEEE 802.1X Authentication frame sent by the AP to the STA"""
+    bssid = hapd.own_addr().replace(':', '')
+    hdr = "b0003a01" + addr.replace(':', '') + bssid + bssid + "1000"
+    fixed = struct.pack("<HHH", WLAN_AUTH_802_1X, auth_transaction, status)
+    return binascii.unhexlify(hdr) + fixed + body
+
+def auth_resp_body(rsne, pqc_elem=b'', nonce=None):
+    """Build the body of an Authentication frame sent by the AP"""
+    if nonce is None:
+        nonce = nonce_elem()
+    return struct.pack("<H", 0) + rsne + nonce + pqc_elem
+
+def sta_auth_frame(hapd, timeout=5):
+    """Wait for an IEEE 802.1X Authentication frame sent by the STA"""
+    for i in range(10):
+        req = hapd.mgmt_rx(timeout=timeout)
+        if req is None:
+            return None
+        if req['subtype'] == 11 and len(req['frame']) >= 30 and \
+           struct.unpack("<H", req['frame'][24:26])[0] == WLAN_AUTH_802_1X:
+            return req
+    return None
+
+def auth_frame_rsne(req):
+    """Get the RSNE from an Authentication frame sent by the STA"""
+    body = req['frame'][30:]
+    if len(body) < 2:
+        raise Exception("Too short Authentication frame from the STA")
+    encap_len, = struct.unpack("<H", body[0:2])
+    for (eid, ext, data) in parse_elems(body[2 + encap_len:]):
+        if eid == WLAN_EID_RSN:
+            return struct.pack("BB", WLAN_EID_RSN, len(data)) + data
+    raise Exception("No RSNE in the Authentication frame from the STA")
+
+def _run_pqc_sta_auth_resp(dev, hapd, sock, ssid, build_body, expected, note):
+    """Inject a crafted AP Authentication frame and check the STA reaction
+
+    The AP is kept in external management frame handling mode so that it does
+    not respond by itself and the STA only processes the injected frame. The
+    body is built from the RSNE that the STA used so that it is only rejected
+    for the reason under test.
+    """
+    dev.dump_monitor()
+    hapd.dump_monitor()
+    pqc_connect(dev, ssid, wait_connect=False)
+
+    req = sta_auth_frame(hapd)
+    if req is None:
+        raise Exception("No Authentication frame from the STA for: " + note)
+
+    body = build_body(auth_frame_rsne(req))
+    frame = build_802_1x_auth_resp(hapd, req['sa'], body=body)
+    sock.send(radiotap_build() + frame)
+
+    ev = dev.wait_event([expected, "CTRL-EVENT-CONNECTED"], timeout=5)
+    if ev is None:
+        raise Exception("STA did not report the expected failure for: " + note)
+    if "CTRL-EVENT-CONNECTED" in ev:
+        raise Exception("STA accepted the frame for: " + note)
+
+    dev.request("DISCONNECT")
+    dev.request("REMOVE_NETWORK all")
+    dev.dump_monitor()
+
+def _pqc_sta_prepare(dev, apdev, ssid):
+    """Start a PQC AP and a monitor interface for injecting AP frames"""
+    # Reset apdev[1] into a known state before using it as monitor interface.
+    hapd2 = hostapd.add_ap(apdev[1], {"ssid": "monitor"})
+    hapd2.disable()
+
+    hapd = hostapd.add_ap(apdev[0], pqc_ap_params(ssid))
+    dev.scan_for_bss(hapd.own_addr(), freq=2412)
+    hapd.set("ext_mgmt_frame_handling", "1")
+    return hapd, start_monitor(apdev[1]["ifname"])
+
+def test_ieee8021x_auth_pqc_sta_invalid_parameters(dev, apdev):
+    """IEEE 802.1X over Authentication frames with an invalid PQC Parameter element from the AP"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-sta-params"
+    hapd, sock = _pqc_sta_prepare(dev[0], apdev, ssid)
+
+    # The STA uses the mandatory PQC profile 2, i.e., security profile 18,
+    # which uses ECP group 20 (P-384) with a 48 octet public key and ML-KEM-768.
+    prof = SECURITY_PROFILE_8021X_PQC_2
+    p384_x = 48 * b'\xff'
+
+    tests = [("Missing PQC Parameter element", b'',
+              "IEEE 802.1X: Missing or too short PQC Parameter element"),
+             # A truncated element makes the whole frame malformed, while an
+             # element that is well formed but too short is ignored.
+             ("Truncated Extended Length Element",
+              pqc_parameter_elem(prof, 2)[:6],
+              "IEEE 802.1X: Failed to parse Authentication frame elements"),
+             ("PQC Parameter element without the Content Present field",
+              pqc_parameter_elem(prof, 2, datalen=1)[:6],
+              "IEEE 802.1X: Missing or too short PQC Parameter element"),
+             ("Security profile not the one selected by the STA",
+              pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_0, 2),
+              "IEEE 802.1X: PQC security profile mismatch"),
+             ("Content Present value used only by the STA",
+              pqc_parameter_elem(prof, 1),
+              "IEEE 802.1X: Unexpected PQC content present value"),
+             ("Truncated ECDH public key",
+              pqc_parameter_elem(prof, 4, 8 * b'\x00'),
+              "IEEE 802.1X: PQC DH pubkey too short"),
+             ("Invalid ECDH public key",
+              pqc_parameter_elem(prof, 4, p384_x + 32 * b'\x00'),
+              "IEEE 802.1X: Failed to compute PQC DH shared secret"),
+             ("Missing ML-KEM ciphertext",
+              pqc_parameter_elem(prof, 2),
+              "IEEE 802.1X: ECDH was initialized but the AP did not use it"),
+             ("Invalid ML-KEM ciphertext",
+              pqc_parameter_elem(prof, 2, 100 * b'\x00'),
+              "IEEE 802.1X: ECDH was initialized but the AP did not use it")]
+
+    try:
+        for note, elem, expected in tests:
+            logger.info(note)
+            _run_pqc_sta_auth_resp(dev[0], hapd, sock, ssid,
+                                   lambda rsne, e=elem: auth_resp_body(rsne, e),
+                                   expected, note)
+    finally:
+        stop_monitor(apdev[1]["ifname"])
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+    pqc_connect(dev[0], ssid)
+
+def test_ieee8021x_auth_pqc_sta_invalid_elements(dev, apdev):
+    """IEEE 802.1X over Authentication frames with invalid elements from the AP"""
+    check_pqc_capab(dev[0])
+
+    ssid = "test-8021x-pqc-sta-elems"
+    hapd, sock = _pqc_sta_prepare(dev[0], apdev, ssid)
+
+    # A PQC Parameter element that is not the reason for rejecting the frame.
+    pqc = pqc_parameter_elem(SECURITY_PROFILE_8021X_PQC_2, 2, 100 * b'\x00')
+
+    tests = [("Encapsulated data longer than the frame",
+              lambda rsne: struct.pack("<H", 1000),
+              "IEEE 802.1X: Encapsulated data exceeds frame length"),
+             ("Missing RSNE",
+              lambda rsne: struct.pack("<H", 0) + nonce_elem() + pqc,
+              "IEEE 802.1X: Missing required elements"),
+             ("Missing Nonce element",
+              lambda rsne: struct.pack("<H", 0) + rsne + pqc,
+              "IEEE 802.1X: Missing required elements"),
+             ("Too short Nonce element",
+              lambda rsne: auth_resp_body(rsne, pqc, nonce_elem(16 * b'\x11')),
+              "IEEE 802.1X: Missing required elements")]
+
+    try:
+        for note, build_body, expected in tests:
+            logger.info(note)
+            dev[0].note(note)
+            _run_pqc_sta_auth_resp(dev[0], hapd, sock, ssid, build_body,
+                                   expected, note)
+    finally:
+        stop_monitor(apdev[1]["ifname"])
+
+    hapd.set("ext_mgmt_frame_handling", "0")
+    pqc_connect(dev[0], ssid)

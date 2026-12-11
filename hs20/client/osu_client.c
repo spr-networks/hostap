@@ -11,7 +11,6 @@
 #include <sys/stat.h>
 
 #include "common.h"
-#include "utils/browser.h"
 #include "utils/base64.h"
 #include "utils/xml-utils.h"
 #include "utils/http-utils.h"
@@ -811,8 +810,7 @@ static void set_pps_cred_username(struct hs20_osu_client *ctx, int id,
 	char *str = xml_node_get_text(ctx->xml, node);
 	if (str == NULL)
 		return;
-	wpa_printf(MSG_INFO, "- Credential/UsernamePassword/Username = %s",
-		   str);
+	wpa_printf(MSG_INFO, "- Credential/UsernamePassword/Username");
 	if (set_cred_quoted(ctx->ifname, id, "username", str) < 0)
 		wpa_printf(MSG_INFO, "Failed to set cred username");
 	xml_node_get_text_free(ctx->xml, str);
@@ -829,7 +827,7 @@ static void set_pps_cred_password(struct hs20_osu_client *ctx, int id,
 	if (pw == NULL)
 		return;
 
-	wpa_printf(MSG_INFO, "- Credential/UsernamePassword/Password = %s", pw);
+	wpa_printf(MSG_INFO, "- Credential/UsernamePassword/Password");
 
 	hex = malloc(len * 2 + 1);
 	if (hex == NULL) {
@@ -1462,11 +1460,10 @@ static void check_workarounds(struct hs20_osu_client *ctx)
 
 static void usage(void)
 {
-	printf("usage: hs20-osu-client [-dddqqKtT] [-S<station ifname>] \\\n"
+	printf("usage: hs20-osu-client [-dddqqKt] [-S<station ifname>] \\\n"
 	       "    [-w<wpa_supplicant ctrl_iface dir>] "
 	       "[-r<result file>] [-f<debug file>] \\\n"
 	       "    [-s<summary file>] \\\n"
-	       "    [-x<spp.xsd file name>] \\\n"
 	       "    <command> [arguments..]\n"
 	       "commands:\n"
 	       "- to_tnds <XML MO> <XML MO in TNDS format> [URN]\n"
@@ -1475,8 +1472,7 @@ static void usage(void)
 	       "- from_tnds <XML MO in TNDS format> <XML MO>\n"
 	       "- set_pps <PerProviderSubscription XML file name>\n"
 	       "- get_fqdn <PerProviderSubscription XML file name>\n"
-	       "- dl_aaa_ca <PPS> <CA file>\n"
-	       "- browser <URL>\n");
+	       "- dl_aaa_ca <PPS> <CA file>\n");
 }
 
 
@@ -1495,7 +1491,7 @@ int main(int argc, char *argv[])
 		return -1;
 
 	for (;;) {
-		c = getopt(argc, argv, "df:hKqr:s:S:tTw:");
+		c = getopt(argc, argv, "df:hKqr:s:S:tw:");
 		if (c < 0)
 			break;
 		switch (c) {
@@ -1523,9 +1519,6 @@ int main(int argc, char *argv[])
 			break;
 		case 't':
 			wpa_debug_timestamp++;
-			break;
-		case 'T':
-			ctx.ignore_tls = 1;
 			break;
 		case 'w':
 			wpas_ctrl_path = optarg;
@@ -1594,18 +1587,6 @@ int main(int argc, char *argv[])
 			exit(0);
 		}
 		ret = cmd_get_fqdn(&ctx, argv[optind + 1]);
-	} else if (strcmp(argv[optind], "browser") == 0) {
-		int ret;
-
-		if (argc - optind < 2) {
-			usage();
-			exit(0);
-		}
-
-		wpa_printf(MSG_INFO, "Launch web browser to URL %s",
-			   argv[optind + 1]);
-		ret = hs20_web_browser(argv[optind + 1], ctx.ignore_tls);
-		wpa_printf(MSG_INFO, "Web browser result: %d", ret);
 	} else {
 		wpa_printf(MSG_INFO, "Unknown command '%s'", argv[optind]);
 	}
